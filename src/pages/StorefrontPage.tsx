@@ -1,9 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Store, ArrowLeft, Smartphone, CreditCard, Wallet, X, CheckCircle2 } from 'lucide-react';
+import { Store, ArrowLeft, Smartphone, CreditCard, Wallet, X, CheckCircle2, Loader2 } from 'lucide-react';
 import { DataPackage, PaymentGatewayPublic, User } from '../types';
 import { api, formatGHS } from '../lib/api';
 import { PackageGrid } from '../components/PackageGrid';
-import { SandboxPaymentModal } from '../components/Modals';
+
+function inferStoreMomoNetwork(phone: string, pkgNetwork?: string): string {
+  const digits = phone.replace(/\D/g, '');
+  if (/^(020|050|23320|23350)/.test(digits)) return 'Telecel Cash';
+  if (/^(026|027|056|057|23326|23327|23356|23357)/.test(digits)) return 'AT Money';
+  if (/^(024|025|053|054|055|059|23324|23325|23353|23354|23355|23359)/.test(digits)) return 'MTN MoMo';
+  if (pkgNetwork?.includes('TELECEL')) return 'Telecel Cash';
+  if (pkgNetwork?.includes('AT')) return 'AT Money';
+  return 'MTN MoMo';
+}
 
 export const StorefrontPage: React.FC<{
   identifier: string;
@@ -17,16 +26,17 @@ export const StorefrontPage: React.FC<{
   const [selectedPkg, setSelectedPkg] = useState<DataPackage | null>(null);
   const [phone, setPhone] = useState('');
   const [buyerEmail, setBuyerEmail] = useState(currentUser?.email || '');
-  const [paymentMethod, setPaymentMethod] = useState(currentUser ? 'wallet' : 'paystack');
+  const [paymentMethod, setPaymentMethod] = useState('paystack');
+  const [momoNetwork, setMomoNetwork] = useState('MTN MoMo');
+  const [momoPhone, setMomoPhone] = useState('');
+  const [momoTouched, setMomoTouched] = useState(false);
   const [loading, setLoading] = useState(false);
   const [checkoutMsg, setCheckoutMsg] = useState('');
+  const [checkoutError, setCheckoutError] = useState('');
+  const [otp, setOtp] = useState('');
+  const [submittingOtp, setSubmittingOtp] = useState(false);
+  const [promptInfo, setPromptInfo] = useState<{ reference: string; text: string; requiresOtp?: boolean; authorizationUrl?: string } | null>(null);
   const [showAnnouncement, setShowAnnouncement] = useState(true);
-  const [sandbox, setSandbox] = useState<{ open: boolean; ref: string; amount: number; provider: string }>({
-    open: false,
-    ref: '',
-    amount: 0,
-    provider: 'paystack',
-  });
 
   useEffect(() => {
     api<any>(`/api/public/store/${encodeURIComponent(identifier)}`)
@@ -34,17 +44,59 @@ export const StorefrontPage: React.FC<{
         setStore(d.store);
         setPackages(d.packages);
         setGateways(d.paymentGateways);
-        if (!currentUser && d.paymentGateways?.length > 0) {
-          setPaymentMethod(d.paymentGateways[0].provider);
-        }
       })
       .catch((err) => setError(err.message));
   }, [identifier]);
+
+  useEffect(() => {
+    if (!promptInfo?.reference) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const st = await api<any>(`/api/payments/status/${encodeURIComponent(promptInfo.reference)}`);
+        if (!active) return;
+        if (st.status === 'completed' && st.webhookVerified) {
+          const first = st.orders?.[0];
+          if (first?.status === 'Awaiting approval') {
+            setCheckoutMsg(first.customer_notice || "Your number needs MTN approval, we'll deliver once approved.");
+          } else if (first?.status === 'Failed' || first?.status === 'Refunded') {
+            setCheckoutMsg(first.customer_notice || `Order ${first.order_code} could not be delivered and has been refunded via Paystack.`);
+          } else {
+            setCheckoutMsg(`Payment confirmed! Order ${first?.order_code || promptInfo.reference} sent to ${phone}.`);
+          }
+          setPromptInfo(null);
+          setSelectedPkg(null);
+          setPhone('');
+          setMomoPhone('');
+          setMomoTouched(false);
+        } else if (st.status === 'failed') {
+          setCheckoutError(st.failureReason || 'Mobile Money payment failed or was cancelled.');
+          setPromptInfo(null);
+        }
+      } catch {
+        // Keep polling
+      }
+    };
+    const timer = setInterval(poll, 2500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [promptInfo?.reference]);
+
+  function handlePhoneChange(val: string) {
+    setPhone(val);
+    if (!momoTouched) {
+      setMomoPhone(val);
+      setMomoNetwork(inferStoreMomoNetwork(val, selectedPkg?.network));
+    }
+  }
 
   async function handleCheckout(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedPkg) return;
     setLoading(true);
+    setCheckoutError('');
     try {
       const res = await api<any>(`/api/public/store/${encodeURIComponent(identifier)}/checkout`, {
         method: 'POST',
@@ -53,6 +105,9 @@ export const StorefrontPage: React.FC<{
           beneficiaryPhone: phone,
           buyerEmail,
           paymentMethod,
+          directMomo: paymentMethod === 'paystack',
+          momoNetwork,
+          momoPhone: (momoPhone || phone).trim(),
         }),
       });
       if (res.paid) {
@@ -67,18 +122,42 @@ export const StorefrontPage: React.FC<{
         setSelectedPkg(null);
         setPhone('');
       } else if (res.awaitingWebhook) {
-        setCheckoutMsg(`${res.displayText} (Ref: ${res.reference})`);
-        setSelectedPkg(null);
+        setPromptInfo({
+          reference: res.reference,
+          text: res.displayText,
+          requiresOtp: Boolean(res.requiresOtp),
+          authorizationUrl: res.authorizationUrl || '',
+        });
       } else if (res.authorizationUrl) {
         window.location.href = res.authorizationUrl;
-      } else if (res.sandboxPrompt) {
-        setSelectedPkg(null);
-        setSandbox({ open: true, ref: res.reference, amount: Number(selectedPkg.price), provider: paymentMethod });
       }
     } catch (err: any) {
-      alert(err.message);
+      setCheckoutError(err.message);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleOtpSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!promptInfo?.reference || !otp.trim()) return;
+    setSubmittingOtp(true);
+    setCheckoutError('');
+    try {
+      const res = await api<any>('/api/payments/paystack/submit-otp', {
+        method: 'POST',
+        body: JSON.stringify({ reference: promptInfo.reference, otp }),
+      });
+      setPromptInfo({
+        ...promptInfo,
+        requiresOtp: false,
+        text: res.displayText || 'OTP submitted! Approve the prompt on your phone.',
+      });
+      setOtp('');
+    } catch (err: any) {
+      setCheckoutError(err.message);
+    } finally {
+      setSubmittingOtp(false);
     }
   }
 
@@ -186,59 +265,93 @@ export const StorefrontPage: React.FC<{
           <div className="bg-white rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
             <div className="bg-gradient-to-r from-[#2563eb] to-[#4f46e5] p-5 text-white flex items-center justify-between">
               <div>
-                <p className="text-xs text-white/80">{selectedPkg.network}</p>
+                <p className="text-xs text-white/80">{selectedPkg.network} • Instant MoMo Checkout</p>
                 <h3 className="text-lg font-extrabold">{selectedPkg.label} — {formatGHS(selectedPkg.price)}</h3>
               </div>
-              <button onClick={() => setSelectedPkg(null)} className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer"><X className="w-5 h-5" /></button>
+              <button onClick={() => { setPromptInfo(null); setCheckoutError(''); setSelectedPkg(null); }} className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer"><X className="w-5 h-5" /></button>
             </div>
-            <form onSubmit={handleCheckout} className="p-6 space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">Beneficiary Phone Number</label>
-                <div className="relative">
-                  <Smartphone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input required type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="059xxxxxxx" className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 text-sm" />
+            {promptInfo ? (
+              <div className="p-6 space-y-4">
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-4 space-y-2 text-sm">
+                  <div className="flex items-center gap-2 font-bold text-emerald-900">
+                    <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+                    <span>Waiting for Mobile Money Approval</span>
+                  </div>
+                  <p className="text-xs text-emerald-800">{promptInfo.text}</p>
+                  <div className="text-xs text-slate-700">Reference: <b className="font-mono">{promptInfo.reference}</b></div>
                 </div>
-              </div>
-              {paymentMethod !== 'wallet' && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">Your Email (for receipt)</label>
-                  <input required type="email" value={buyerEmail} onChange={(e) => setBuyerEmail(e.target.value)} placeholder="buyer@example.com" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm" />
-                </div>
-              )}
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold text-slate-600">Payment Method</label>
-                {currentUser && (
-                  <label className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 text-xs cursor-pointer">
-                    <span className="flex items-center gap-2"><input type="radio" checked={paymentMethod === 'wallet'} onChange={() => setPaymentMethod('wallet')} /><Wallet className="w-4 h-4 text-emerald-600" /> Wallet Balance</span>
-                    <b>{formatGHS(currentUser.wallet_balance)}</b>
-                  </label>
+                {promptInfo.requiresOtp && (
+                  <form onSubmit={handleOtpSubmit} className="flex gap-2">
+                    <input required value={otp} onChange={(e) => setOtp(e.target.value)} placeholder="Enter MoMo OTP" className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+                    <button type="submit" disabled={submittingOtp} className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold cursor-pointer">
+                      {submittingOtp ? 'Sending...' : 'Submit OTP'}
+                    </button>
+                  </form>
                 )}
-                {gateways.map((gw) => (
-                  <label key={gw.provider} className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 text-xs cursor-pointer">
-                    <span className="flex items-center gap-2"><input type="radio" checked={paymentMethod === gw.provider} onChange={() => setPaymentMethod(gw.provider)} /><CreditCard className="w-4 h-4 text-blue-600" /> {gw.display_name}</span>
-                    <span className="text-slate-400">{gw.hasLiveKeys ? 'Live' : gw.mode}</span>
-                  </label>
-                ))}
+                {checkoutError && <div className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg p-2.5">{checkoutError}</div>}
               </div>
-              <button type="submit" disabled={loading} className="w-full py-3 rounded-xl bg-blue-600 text-white font-bold text-sm cursor-pointer">
-                {loading ? 'Processing...' : `Pay ${formatGHS(selectedPkg.price)}`}
-              </button>
-            </form>
+            ) : (
+              <form onSubmit={handleCheckout} className="p-6 space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Recipient Phone Number</label>
+                  <div className="relative">
+                    <Smartphone className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input required type="tel" value={phone} onChange={(e) => handlePhoneChange(e.target.value)} placeholder="059xxxxxxx" className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 text-sm" />
+                  </div>
+                </div>
+                {paymentMethod === 'paystack' && (
+                  <div className="p-3 rounded-xl bg-blue-50/60 border border-blue-200 space-y-2 text-xs">
+                    <div className="font-bold text-slate-800">Paystack Ghana Mobile Money</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <select value={momoNetwork} onChange={(e) => setMomoNetwork(e.target.value)} className="px-2.5 py-2 rounded-lg border border-slate-200 bg-white">
+                        <option value="MTN MoMo">MTN MoMo</option>
+                        <option value="Telecel Cash">Telecel Cash</option>
+                        <option value="AT Money">AirtelTigo Money</option>
+                      </select>
+                      <input
+                        required
+                        type="tel"
+                        value={momoPhone}
+                        onChange={(e) => { setMomoTouched(true); setMomoPhone(e.target.value); }}
+                        placeholder="Paying MoMo number"
+                        className="px-2.5 py-2 rounded-lg border border-slate-200 bg-white"
+                      />
+                    </div>
+                  </div>
+                )}
+                {paymentMethod !== 'wallet' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">Email (optional, for receipt)</label>
+                    <input type="email" value={buyerEmail} onChange={(e) => setBuyerEmail(e.target.value)} placeholder="buyer@example.com" className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs" />
+                  </div>
+                )}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-600">Payment Method</label>
+                  <label className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 text-xs cursor-pointer">
+                    <span className="flex items-center gap-2"><input type="radio" checked={paymentMethod === 'paystack'} onChange={() => setPaymentMethod('paystack')} /><CreditCard className="w-4 h-4 text-blue-600" /> Paystack Mobile Money</span>
+                    <span className="text-blue-600 font-bold">Instant Prompt</span>
+                  </label>
+                  {gateways.filter((g) => g.provider !== 'paystack').map((gw) => (
+                    <label key={gw.provider} className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 text-xs cursor-pointer">
+                      <span className="flex items-center gap-2"><input type="radio" checked={paymentMethod === gw.provider} onChange={() => setPaymentMethod(gw.provider)} /><CreditCard className="w-4 h-4 text-blue-600" /> {gw.display_name}</span>
+                    </label>
+                  ))}
+                  {currentUser && Number(currentUser.wallet_balance) > 0 && (
+                    <label className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 text-xs cursor-pointer">
+                      <span className="flex items-center gap-2"><input type="radio" checked={paymentMethod === 'wallet'} onChange={() => setPaymentMethod('wallet')} /><Wallet className="w-4 h-4 text-emerald-600" /> Optional Wallet Balance</span>
+                      <b>{formatGHS(currentUser.wallet_balance)}</b>
+                    </label>
+                  )}
+                </div>
+                {checkoutError && <div className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg p-2.5">{checkoutError}</div>}
+                <button type="submit" disabled={loading} className="w-full py-3 rounded-xl bg-blue-600 text-white font-bold text-sm cursor-pointer disabled:opacity-60">
+                  {loading ? 'Sending MoMo Prompt...' : `Pay ${formatGHS(selectedPkg.price)} via MoMo`}
+                </button>
+              </form>
+            )}
           </div>
         </div>
       )}
-
-      <SandboxPaymentModal
-        open={sandbox.open}
-        reference={sandbox.ref}
-        amount={sandbox.amount}
-        provider={sandbox.provider}
-        onClose={() => setSandbox((s) => ({ ...s, open: false }))}
-        onVerified={() => {
-          setSandbox((s) => ({ ...s, open: false }));
-          setCheckoutMsg(`Payment confirmed! Order status is tracked in your receipt & order history.`);
-        }}
-      />
     </div>
   );
 };

@@ -1428,9 +1428,18 @@ export const AdminPortal: React.FC<{
                   <div key={gw.provider} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 text-xs">
                     <div className="flex items-center justify-between">
                       <div>
-                        <h4 className="font-extrabold text-sm text-slate-900">{gw.display_name}</h4>
+                        <h4 className="font-extrabold text-sm text-slate-900 flex flex-wrap items-center gap-2">
+                          {gw.display_name}
+                          {gw.envConfigured && (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
+                              Render Env Vars Active ({gw.mode})
+                            </span>
+                          )}
+                        </h4>
                         {gw.provider === 'paystack' && (
-                          <p className="text-[11px] text-slate-400">Webhook URL: <code>{window.location.origin}/api/payments/paystack/webhook</code></p>
+                          <p className="text-[11px] text-slate-400">
+                            Webhook URL: <code>{window.location.origin}/api/payments/paystack/webhook</code> (Set <code>PAYSTACK_SECRET_KEY</code> &amp; <code>PAYSTACK_PUBLIC_KEY</code> in Render Env)
+                          </p>
                         )}
                         {gw.provider === 'hubtel' && (
                           <p className="text-[11px] text-slate-400">Webhook URL: <code>{window.location.origin}/api/payments/hubtel/webhook</code></p>

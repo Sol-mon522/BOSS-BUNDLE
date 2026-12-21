@@ -57,11 +57,45 @@ export const DashboardView: React.FC<{
   const [bulkRawText, setBulkRawText] = useState('');
   const [bulkFileName, setBulkFileName] = useState('');
   const [validated, setValidated] = useState<{ valid: any[]; invalid: any[]; totalCost: number } | null>(null);
+  const [bulkPayMethod, setBulkPayMethod] = useState('paystack');
+  const [bulkMomoNetwork, setBulkMomoNetwork] = useState('MTN MoMo');
+  const [bulkMomoPhone, setBulkMomoPhone] = useState(user.phone || '');
+  const [bulkPendingRef, setBulkPendingRef] = useState('');
   const [submittingBulk, setSubmittingBulk] = useState(false);
 
   useEffect(() => {
     api('/api/dashboard/summary').then(setSummary).catch(() => {});
   }, [refreshTrigger]);
+
+  useEffect(() => {
+    if (!bulkPendingRef) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const st = await api<any>(`/api/payments/status/${encodeURIComponent(bulkPendingRef)}`);
+        if (!active) return;
+        if (st.status === 'completed' && st.webhookVerified) {
+          onNotify(`Payment confirmed! ${(st.orders || []).length} bulk order(s) dispatched.`);
+          setBulkPendingRef('');
+          setValidated(null);
+          setBulkRawText('');
+          setBulkFileName('');
+          const s = await api('/api/dashboard/summary');
+          setSummary(s);
+        } else if (st.status === 'failed') {
+          onNotify(st.failureReason || 'Bulk MoMo payment failed.', true);
+          setBulkPendingRef('');
+        }
+      } catch {
+        // Keep polling
+      }
+    };
+    const timer = setInterval(poll, 2500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [bulkPendingRef]);
 
   function handleDownloadTemplate() {
     const csv = 'phone,volume_gb\n0593469928,2\n0549723724,5\n';
@@ -107,22 +141,32 @@ export const DashboardView: React.FC<{
     if (!validated?.valid?.length) return;
     setSubmittingBulk(true);
     try {
-      await api('/api/orders/purchase', {
+      const res = await api<any>('/api/orders/purchase', {
         method: 'POST',
         body: JSON.stringify({
-          paymentMethod: 'wallet',
+          paymentMethod: bulkPayMethod,
+          directMomo: bulkPayMethod === 'paystack',
+          momoNetwork: bulkMomoNetwork,
+          momoPhone: bulkMomoPhone || validated.valid[0]?.beneficiaryPhone || user.phone,
           items: validated.valid.map((v) => ({
             packageId: v.packageId,
             beneficiaryPhone: v.beneficiaryPhone,
           })),
         }),
       });
-      onNotify(`Successfully placed ${validated.valid.length} bulk orders!`);
-      setValidated(null);
-      setBulkRawText('');
-      setBulkFileName('');
-      const s = await api('/api/dashboard/summary');
-      setSummary(s);
+      if (res.paid) {
+        onNotify(`Successfully placed ${validated.valid.length} bulk orders!`);
+        setValidated(null);
+        setBulkRawText('');
+        setBulkFileName('');
+        const s = await api('/api/dashboard/summary');
+        setSummary(s);
+      } else if (res.awaitingWebhook) {
+        setBulkPendingRef(res.reference);
+        onNotify(res.displayText || `MoMo prompt sent (Ref: ${res.reference}). Approve on your phone.`);
+      } else if (res.authorizationUrl) {
+        window.location.href = res.authorizationUrl;
+      }
     } catch (err: any) {
       onNotify(err.message, true);
     } finally {
@@ -174,12 +218,15 @@ export const DashboardView: React.FC<{
           </div>
         </div>
 
-        {/* Card 2: Wallet Balance */}
+        {/* Card 2: Optional Wallet Balance */}
         <div className={`rounded-2xl border p-5 shadow-xs flex items-start justify-between ${cardBg}`}>
           <div className="flex-1 pr-3">
-            <p className={`text-sm font-medium ${subText}`}>Wallet Balance</p>
-            <p className="text-3xl font-extrabold mt-1 mb-4">
+            <p className={`text-sm font-medium ${subText}`}>Optional Site Wallet</p>
+            <p className="text-3xl font-extrabold mt-1 mb-1">
               {formatGHS(summary?.walletBalance ?? user.wallet_balance)}
+            </p>
+            <p className={`text-[11px] mb-3 ${subText}`}>
+              Not required — pay per order via Mobile Money
             </p>
             <div className="space-y-2 max-w-[160px]">
               <button
@@ -321,16 +368,48 @@ export const DashboardView: React.FC<{
           </button>
 
           {validated && validated.valid.length > 0 && (
-            <button
-              type="button"
-              disabled={submittingBulk}
-              onClick={handleSubmitBulk}
-              className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer disabled:opacity-60"
-            >
-              {submittingBulk
-                ? 'Submitting...'
-                : `Pay ${formatGHS(validated.totalCost)} & Send ${validated.valid.length} Orders`}
-            </button>
+            <>
+              <select
+                value={bulkPayMethod}
+                onChange={(e) => setBulkPayMethod(e.target.value)}
+                className="px-3 py-2.5 rounded-xl border border-slate-200 text-xs bg-white text-slate-700 font-semibold"
+              >
+                <option value="paystack">Paystack Mobile Money</option>
+                <option value="wallet">Optional Wallet Balance</option>
+              </select>
+              {bulkPayMethod === 'paystack' && (
+                <>
+                  <select
+                    value={bulkMomoNetwork}
+                    onChange={(e) => setBulkMomoNetwork(e.target.value)}
+                    className="px-3 py-2.5 rounded-xl border border-slate-200 text-xs bg-white text-slate-700"
+                  >
+                    <option value="MTN MoMo">MTN MoMo</option>
+                    <option value="Telecel Cash">Telecel Cash</option>
+                    <option value="AT Money">AirtelTigo Money</option>
+                  </select>
+                  <input
+                    type="tel"
+                    value={bulkMomoPhone}
+                    onChange={(e) => setBulkMomoPhone(e.target.value)}
+                    placeholder="Paying MoMo number"
+                    className="px-3 py-2.5 rounded-xl border border-slate-200 text-xs bg-white text-slate-700 w-36"
+                  />
+                </>
+              )}
+              <button
+                type="button"
+                disabled={submittingBulk || Boolean(bulkPendingRef)}
+                onClick={handleSubmitBulk}
+                className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer disabled:opacity-60"
+              >
+                {submittingBulk
+                  ? 'Sending MoMo Prompt...'
+                  : bulkPendingRef
+                    ? `Awaiting MoMo Approval (${bulkPendingRef})...`
+                    : `Pay ${formatGHS(validated.totalCost)} (${bulkPayMethod === 'wallet' ? 'Wallet' : 'MoMo'}) & Send ${validated.valid.length} Orders`}
+              </button>
+            </>
           )}
         </div>
 
@@ -647,7 +726,7 @@ export const AfaOrdersView: React.FC<{
   const [idNumber, setIdNumber] = useState('');
   const [dob, setDob] = useState('');
   const [location, setLocation] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState('wallet');
+  const [paymentMethod, setPaymentMethod] = useState('paystack');
 
   useEffect(() => {
     api<any>('/api/afa-orders').then((d) => {
@@ -669,6 +748,9 @@ export const AfaOrdersView: React.FC<{
         setFullName(''); setPhone(''); setIdNumber(''); setDob(''); setLocation('');
         const d = await api<any>('/api/afa-orders');
         setOrders(d.orders); setSummary(d.summary);
+      } else if (res.awaitingWebhook) {
+        onNotify(res.displayText || `MoMo prompt sent (${res.reference}). Approve on your phone.`);
+        setShowForm(false);
       } else if (res.authorizationUrl) {
         window.location.href = res.authorizationUrl;
       } else if (res.sandboxPrompt) {
@@ -712,10 +794,11 @@ export const AfaOrdersView: React.FC<{
             <input required type="date" value={dob} onChange={(e) => setDob(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-800" />
             <input required value={location} onChange={(e) => setLocation(e.target.value)} placeholder="Town / Region" className="px-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-800" />
             <select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-800">
-              <option value="wallet">Wallet Balance</option>
-              {config.paymentGateways.map((g) => (
+              <option value="paystack">Paystack Mobile Money</option>
+              {config.paymentGateways.filter((g) => g.provider !== 'paystack').map((g) => (
                 <option key={g.provider} value={g.provider}>{g.display_name}</option>
               ))}
+              <option value="wallet">Optional Wallet Balance</option>
             </select>
           </div>
           <button type="submit" className="px-5 py-2.5 rounded-xl bg-indigo-600 text-white font-bold text-xs cursor-pointer">
