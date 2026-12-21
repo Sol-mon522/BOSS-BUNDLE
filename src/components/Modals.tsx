@@ -149,7 +149,15 @@ export const BuyBundleModal: React.FC<BuyModalProps> = ({
       });
 
       if (res.paid) {
-        onSuccess(`Order placed! ${pkg.network} ${pkg.label} for ${phone}.`);
+        const awaitingOrder = (res.orders || []).find((o: any) => o.status === 'Awaiting approval');
+        if (awaitingOrder) {
+          onSuccess(
+            awaitingOrder.customer_notice ||
+              "Your number needs MTN approval, we'll deliver once approved."
+          );
+        } else {
+          onSuccess(`Order placed! ${pkg.network} ${pkg.label} for ${phone}.`);
+        }
         onClose();
         return;
       }
@@ -202,9 +210,20 @@ export const BuyBundleModal: React.FC<BuyModalProps> = ({
             <button
               onClick={async () => {
                 try {
-                  await api('/api/payments/verify', { method: 'POST', body: JSON.stringify({ reference: promptInfo.reference }) });
+                  const verified = await api<any>('/api/payments/verify', { method: 'POST', body: JSON.stringify({ reference: promptInfo.reference }) });
                   setPromptInfo(null);
-                  onSuccess(`Payment confirmed & order dispatched (${promptInfo.reference})!`);
+                  const awaitingOrder =
+                    verified?.order?.status === 'Awaiting approval'
+                      ? verified.order
+                      : (verified?.orders || []).find((o: any) => o.status === 'Awaiting approval');
+                  if (awaitingOrder) {
+                    onSuccess(
+                      awaitingOrder.customer_notice ||
+                        "Your number needs MTN approval, we'll deliver once approved."
+                    );
+                  } else {
+                    onSuccess(`Payment confirmed & order dispatched (${promptInfo.reference})!`);
+                  }
                   onClose();
                 } catch (err: any) {
                   setError(err.message);
@@ -580,7 +599,7 @@ export const CartModal: React.FC<CartModalProps> = ({
     setLoading(true);
     setError('');
     try {
-      await api('/api/orders/purchase', {
+      const res = await api('/api/orders/purchase', {
         method: 'POST',
         body: JSON.stringify({
           paymentMethod: 'wallet',
@@ -588,7 +607,15 @@ export const CartModal: React.FC<CartModalProps> = ({
         }),
       });
       onClear();
-      onSuccess(`Checkout complete! ${items.length} bundle order(s) submitted.`);
+      const awaitingOrder = (res.orders || []).find((o: any) => o.status === 'Awaiting approval');
+      if (awaitingOrder) {
+        onSuccess(
+          awaitingOrder.customer_notice ||
+            "Your number needs MTN approval, we'll deliver once approved."
+        );
+      } else {
+        onSuccess(`Checkout complete! ${items.length} bundle order(s) submitted.`);
+      }
       onClose();
     } catch (err: any) {
       setError(err.message);
