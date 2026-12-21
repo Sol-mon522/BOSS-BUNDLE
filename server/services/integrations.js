@@ -213,6 +213,30 @@ export function verifyPaystackWebhookSignature(rawBody, signature, secretKey) {
   return hash === signature;
 }
 
+export function buildSupplierAuthHeaders(supplier, includeJsonContentType = true) {
+  const headers = includeJsonContentType ? { 'Content-Type': 'application/json' } : {};
+  if (!supplier?.api_key) return headers;
+
+  if (supplier.auth_type === 'bearer') {
+    headers['Authorization'] = `Bearer ${supplier.api_key}`;
+  } else if (supplier.auth_type === 'x-api-key') {
+    headers['X-API-Key'] = supplier.api_key;
+  } else if (supplier.auth_type === 'basic') {
+    const token = Buffer.from(`${supplier.api_key}:${supplier.api_secret || ''}`).toString('base64');
+    headers['Authorization'] = `Basic ${token}`;
+  } else {
+    headers[supplier.auth_header_name || 'Authorization'] = supplier.api_key;
+  }
+  return headers;
+}
+
+export function joinSupplierUrl(baseUrl, pathPart = '') {
+  const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+  const cleanPath = String(pathPart || '').trim();
+  if (!cleanPath || cleanPath === '/') return cleanBase;
+  return `${cleanBase}${cleanPath.startsWith('/') ? '' : '/'}${cleanPath}`;
+}
+
 /**
  * Dispatch an order to the active Data Bundle Supplier API (or sandbox/manual queue).
  */
@@ -235,29 +259,21 @@ export async function dispatchOrderToSupplier(order) {
       const networkMap = JSON.parse(supplier.network_map_json || '{}');
       const mappedNetwork = networkMap[order.network] || order.network;
 
-      const bodyStr = (supplier.payload_template || '{}')
-        .replaceAll('{{network}}', order.network)
-        .replaceAll('{{network_code}}', mappedNetwork)
-        .replaceAll('{{volume_gb}}', String(order.volume_gb))
-        .replaceAll('{{package_label}}', order.package_label)
-        .replaceAll('{{phone}}', order.beneficiary_phone)
-        .replaceAll('{{reference}}', order.order_code);
+      const applyVars = (tpl) =>
+        String(tpl || '')
+          .replaceAll('{{network}}', order.network)
+          .replaceAll('{{network_code}}', mappedNetwork)
+          .replaceAll('{{volume_gb}}', String(order.volume_gb))
+          .replaceAll('{{volume_mb}}', String(Number(order.volume_gb) * 1000))
+          .replaceAll('{{package_label}}', order.package_label)
+          .replaceAll('{{phone}}', order.beneficiary_phone)
+          .replaceAll('{{reference}}', order.order_code);
 
-      const headers = { 'Content-Type': 'application/json' };
-      if (supplier.api_key) {
-        if (supplier.auth_type === 'bearer') {
-          headers['Authorization'] = `Bearer ${supplier.api_key}`;
-        } else if (supplier.auth_type === 'x-api-key') {
-          headers['X-API-Key'] = supplier.api_key;
-        } else if (supplier.auth_type === 'basic') {
-          const token = Buffer.from(`${supplier.api_key}:${supplier.api_secret || ''}`).toString('base64');
-          headers['Authorization'] = `Basic ${token}`;
-        } else {
-          headers[supplier.auth_header_name || 'Authorization'] = supplier.api_key;
-        }
-      }
+      const bodyStr = applyVars(supplier.payload_template || '{}');
+      const resolvedEndpoint = applyVars(supplier.endpoint_path || '/orders');
+      const headers = buildSupplierAuthHeaders(supplier, (supplier.http_method || 'POST') !== 'GET');
 
-      const fullUrl = `${supplier.base_url.replace(/\/$/, '')}${supplier.endpoint_path.startsWith('/') ? '' : '/'}${supplier.endpoint_path}`;
+      const fullUrl = joinSupplierUrl(supplier.base_url, resolvedEndpoint);
       const res = await fetch(fullUrl, {
         method: supplier.http_method || 'POST',
         headers,
