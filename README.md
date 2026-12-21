@@ -44,19 +44,16 @@ It supports three isolated roles (**Non-Agent**, **Agent**, and **Super Admin**)
 
 ## 3. Connecting Payment Platforms (`/admin` → Payment & API Hub)
 
-### Paystack (Live or Sandbox)
-1. Open `/admin` → **Payment & API Hub** → **Paystack**.
-2. Leave keys blank to run in **Sandbox Mode** (for instant test checkouts), or paste your Paystack **Public Key (`pk_live_...` / `pk_test_...`)**, **Secret Key (`sk_live_...` / `sk_test_...`)**, and **Webhook Secret**.
-3. Click **Save** and **Test Connection**.
-4. In your Paystack Dashboard, set your Webhook URL to:
-   ```text
-   https://your-domain.com/api/payments/paystack/webhook
-   ```
-
-### Flutterwave, Manual MoMo & Custom Payment APIs
-- **Flutterwave:** Enter your `publicKey` and `secretKey` (`FLWSECK...`), tick **Enabled**, and click **Save**.
-- **Manual Mobile Money:** Configure your MoMo network, number, account name, and instructions. Customers see your MoMo details at checkout, and you confirm deposits in **Orders & MoMo Queue**.
-- **Custom Payment API:** Provide `initUrl`, `verifyUrl`, `apiKey`, and `authHeader`.
+### Paystack & Hubtel (Automatic Ghana Mobile Money & Card)
+1. Open `/admin` → **Payment & API Hub** → **Paystack (Ghana MoMo & Card)** or **Hubtel (Ghana Mobile Money)**.
+2. Leave keys blank to run in **Sandbox Mode** (for instant test checkouts), or paste your live credentials:
+   - **Paystack:** **Public Key (`pk_live_...`)**, **Secret Key (`sk_live_...`)**, and **Webhook Secret**. Supports Paystack Checkout (`mobile_money` + `card`) and direct Ghana MoMo prompt.
+   - **Hubtel:** **Client ID**, **Client Secret**, **Merchant Account Number**, and optional **Webhook Secret**.
+3. Configure your **Admin MoMo Network**, **Admin MoMo Number**, and **Admin MoMo Account Name** under **Monetization & Store Governance Rules** (no numbers are hardcoded).
+4. Set your Webhook URLs:
+   - Paystack: `https://your-domain.com/api/payments/paystack/webhook`
+   - Hubtel: `https://your-domain.com/api/payments/hubtel/webhook`
+5. Once a payment webhook is verified, **BOSS_BUNDLE** automatically creates the order and dispatches it to your active Supplier API.
 
 ---
 
