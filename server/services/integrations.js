@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { db, getSettingsMap, logApiActivity } from '../db.js';
+import { db, getSettingsMap, logApiActivity, createAdminNotification } from '../db.js';
 import { generateCode } from '../auth.js';
 
 export function getGateway(provider) {
@@ -429,20 +429,75 @@ export function extractBalanceNumber(payload) {
 }
 
 export function classifyVendorResponse(httpStatus, ok, responseText) {
+  const raw = String(responseText || '');
+  const rawLower = raw.toLowerCase();
   let parsed = null;
   try {
-    parsed = JSON.parse(responseText);
+    parsed = JSON.parse(raw);
   } catch {
     parsed = null;
   }
 
-  // 1. Clear rejection from HTTP 4xx or explicit error JSON
-  if (httpStatus >= 400 && httpStatus < 500) {
-    return { status: 'Failed', shouldRefund: true, reason: `Vendor rejected order (HTTP ${httpStatus})` };
+  // 1. Detect OrderMart / vendor "Not approved yet" / "left out" / 0 orders / GHS 0.00 (even on HTTP 200)
+  const serializedLower = parsed ? JSON.stringify(parsed).toLowerCase() : rawLower;
+  const mentionsNotApproved =
+    /not approved yet|needs?\s*mtn\s*approval|not approved|unapproved|left out/i.test(serializedLower);
+
+  const countFields = parsed && typeof parsed === 'object'
+    ? [
+        parsed.orders_count,
+        parsed.order_count,
+        parsed.total_orders,
+        parsed.ordersCount,
+        parsed.accepted_count,
+        parsed.accepted,
+        parsed.created,
+        parsed.processed,
+        parsed.data?.orders_count,
+        parsed.data?.order_count,
+        parsed.data?.total_orders,
+        parsed.data?.accepted,
+        Array.isArray(parsed.orders) ? parsed.orders.length : undefined,
+        Array.isArray(parsed.data?.orders) ? parsed.data.orders.length : undefined,
+      ]
+    : [];
+  const countZero = countFields.some((v) => v === 0 || v === '0');
+  const countPositive = countFields.some((v) => typeof v === 'number' ? v > 0 : /^\d+$/.test(String(v ?? '').trim()) && Number(v) > 0);
+
+  const textZeroOrders = /\b0\s*orders?\b/i.test(serializedLower) && /ghs\s*0(\.00)?|skipped|left out|not approved/i.test(serializedLower);
+  const amountZero =
+    parsed &&
+    typeof parsed === 'object' &&
+    [parsed.total_amount, parsed.amount_charged, parsed.charged, parsed.total, parsed.data?.total_amount, parsed.data?.amount_charged].some(
+      (v) => Number(v) === 0 && v !== undefined && v !== null && v !== ''
+    );
+
+  if (mentionsNotApproved || ((countZero || amountZero || textZeroOrders) && /skip|left out|approv|0\s*order/i.test(serializedLower))) {
+    return {
+      status: 'Awaiting approval',
+      awaitingApproval: true,
+      shouldRefund: false,
+      supplierCharged: false,
+      customerNotice: "Your number needs MTN approval, we'll deliver once approved",
+      reason: 'Vendor skipped unapproved MTN number (0 orders, GHS 0.00 charged).',
+    };
   }
+
+  // 2. Clear rejection from HTTP 4xx or explicit error JSON
+  if (httpStatus >= 400 && httpStatus < 500) {
+    return {
+      status: 'Failed',
+      awaitingApproval: false,
+      shouldRefund: true,
+      supplierCharged: false,
+      customerNotice: 'Order was rejected by the network provider and has been refunded.',
+      reason: `Vendor rejected order (HTTP ${httpStatus})`,
+    };
+  }
+
   if (parsed && typeof parsed === 'object') {
-    const statusStr = String(parsed.status ?? parsed.state ?? '').trim().toLowerCase();
-    const msgStr = String(parsed.message ?? parsed.error ?? '').trim().toLowerCase();
+    const statusStr = String(parsed.status ?? parsed.state ?? parsed.data?.status ?? '').trim().toLowerCase();
+    const msgStr = String(parsed.message ?? parsed.error ?? parsed.data?.message ?? '').trim().toLowerCase();
     if (
       parsed.success === false ||
       parsed.ok === false ||
@@ -450,32 +505,113 @@ export function classifyVendorResponse(httpStatus, ok, responseText) {
       (typeof parsed.error === 'string' && parsed.error.trim().length > 0) ||
       ['failed', 'fail', 'rejected', 'error', 'cancelled', 'canceled', 'invalid', 'declined', 'insufficient_balance'].includes(statusStr)
     ) {
-      return { status: 'Failed', shouldRefund: true, reason: parsed.message || parsed.error || `Vendor status: ${statusStr}` };
+      return {
+        status: 'Failed',
+        awaitingApproval: false,
+        shouldRefund: true,
+        supplierCharged: false,
+        customerNotice: 'Order was rejected by the network provider and has been refunded.',
+        reason: parsed.message || parsed.error || `Vendor status: ${statusStr}`,
+      };
     }
 
-    // 2. Clear success ONLY when HTTP 2xx AND vendor clearly confirms success
-    if (
-      ok &&
-      (parsed.success === true ||
-        parsed.ok === true ||
-        ['success', 'successful', 'ok', 'delivered', 'completed'].includes(statusStr))
-    ) {
-      return { status: 'Delivered', shouldRefund: false, reason: parsed.message || 'Vendor confirmed success' };
+    // 3. NEVER treat HTTP 200 alone as Delivered — require explicit confirmed order acceptance
+    //    AND ensure it isn't a 0-order / 0-GHS / skipped response
+    const hasPositiveStatusFlag =
+      parsed.success === true ||
+      parsed.ok === true ||
+      parsed.status === true ||
+      ['success', 'successful', 'delivered', 'completed', 'accepted'].includes(statusStr);
+    const hasAcceptedOrderConfirmation =
+      (hasPositiveStatusFlag || (countPositive && /accepted|created|placed|delivered|success|order/i.test(msgStr))) &&
+      !countZero &&
+      !amountZero &&
+      !textZeroOrders &&
+      !mentionsNotApproved;
+
+    // Require either an explicit order/transaction reference/id or explicit non-zero order confirmation when count fields exist
+    const hasExplicitRejectionHint = /left out|skipped|not approved|0 orders/i.test(msgStr);
+    if (ok && hasAcceptedOrderConfirmation && !hasExplicitRejectionHint) {
+      return {
+        status: 'Delivered',
+        awaitingApproval: false,
+        shouldRefund: false,
+        supplierCharged: true,
+        customerNotice: 'Your data bundle has been delivered!',
+        reason: parsed.message || 'Vendor confirmed accepted order',
+      };
     }
 
-    // Explicit queued/processing/unclear status -> Pending (never Failed, never auto-resend)
-    if (ok && (statusStr || msgStr)) {
-      return { status: 'Pending', shouldRefund: false, reason: 'Vendor response did not confirm final delivery; kept Pending' };
+    // Queued / processing / HTTP 200 without explicit accepted-order confirmation -> Pending
+    if (ok && (statusStr || msgStr || Object.keys(parsed).length > 0)) {
+      return {
+        status: 'Pending',
+        awaitingApproval: false,
+        shouldRefund: false,
+        supplierCharged: false,
+        customerNotice: 'Order is pending confirmation from the network provider.',
+        reason: 'HTTP 200 received without explicit order acceptance confirmation; kept Pending',
+      };
     }
   }
 
-  // 3. HTTP 5xx, empty, or non-JSON/unclear responses -> Pending
-  return { status: 'Pending', shouldRefund: false, reason: `Unclear vendor response (HTTP ${httpStatus}); kept Pending` };
+  // 4. HTTP 5xx, empty, or non-JSON/unclear 200 responses -> Pending (never Delivered)
+  return {
+    status: 'Pending',
+    awaitingApproval: false,
+    shouldRefund: false,
+    supplierCharged: false,
+    customerNotice: 'Order is pending confirmation from the network provider.',
+    reason: `Unclear vendor response (HTTP ${httpStatus}); kept Pending`,
+  };
 }
 
-export function resolveSupplierOrderRequest(supplier, order) {
+export async function refundPaystackTransaction(reference, amountGhs) {
+  const gw = getGateway('paystack');
+  const secretKey = gw?.config?.secretKey || '';
+  if (!secretKey || !secretKey.startsWith('sk_')) {
+    logApiActivity('payment', 'paystack', '/sandbox/refund', 200, true, `Sandbox Paystack refund issued for ${reference} (GHS ${amountGhs})`);
+    return { ok: true, mode: 'sandbox', refundReference: `SBX-RF-${generateCode('', 8)}` };
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      'https://api.paystack.co/refund',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          transaction: reference,
+          amount: Math.round(Number(amountGhs) * 100),
+          currency: gw?.config?.currency || 'GHS',
+          merchant_note: 'Auto-refund: MTN number not approved within 24 hours',
+        }),
+      },
+      15000
+    );
+    const data = await res.json().catch(() => ({}));
+    logApiActivity('payment', 'paystack', '/refund', res.status, Boolean(res.ok && data.status), data.message || `HTTP ${res.status}`);
+    if (!res.ok || !data.status) {
+      return { ok: false, error: data.message || `Paystack refund failed (HTTP ${res.status})` };
+    }
+    return {
+      ok: true,
+      mode: 'paystack_live',
+      refundReference: String(data.data?.id || data.data?.transaction?.reference || reference),
+    };
+  } catch (err) {
+    logApiActivity('payment', 'paystack', '/refund', 500, false, sanitizeLogText(err.message, [secretKey]));
+    return { ok: false, error: err.message };
+  }
+}
+
+export function resolveSupplierOrderRequest(supplier, order, attemptReference = null) {
   const networkMap = JSON.parse(supplier.network_map_json || '{}');
   const mappedNetwork = networkMap[order.network] || '';
+  const ref = attemptReference || order.order_code;
 
   const applyVars = (tpl) =>
     String(tpl || '')
@@ -485,7 +621,7 @@ export function resolveSupplierOrderRequest(supplier, order) {
       .replaceAll('{{volume_mb}}', String(Number(order.volume_gb) * 1000))
       .replaceAll('{{package_label}}', order.package_label)
       .replaceAll('{{phone}}', order.beneficiary_phone)
-      .replaceAll('{{reference}}', order.order_code);
+      .replaceAll('{{reference}}', ref);
 
   const method = (supplier.http_method || 'POST').toUpperCase();
   const bodyStr = applyVars(supplier.payload_template || '{}');
@@ -493,7 +629,7 @@ export function resolveSupplierOrderRequest(supplier, order) {
   const headers = buildSupplierAuthHeaders(supplier, method !== 'GET');
   const fullUrl = joinSupplierUrl(supplier.base_url, resolvedEndpoint);
 
-  return { method, fullUrl, headers, bodyStr, mappedNetwork };
+  return { method, fullUrl, headers, bodyStr, mappedNetwork, ref };
 }
 
 async function checkSupplierWalletBalance(supplier, requiredCost, secrets) {
@@ -544,14 +680,16 @@ async function checkSupplierWalletBalance(supplier, requiredCost, secrets) {
 export async function dispatchOrderToSupplier(order, options = {}) {
   const settings = getSettingsMap();
   const mode = settings.fulfillment_mode || 'auto';
-  const { fromVerifiedWebhook = false } = options;
+  const { fromVerifiedWebhook = false, allowRetry = false, attemptNumber = 0 } = options;
 
-  if (mode === 'manual' && !fromVerifiedWebhook) {
+  if (mode === 'manual' && !fromVerifiedWebhook && !allowRetry) {
     return {
       status: 'Pending',
       source: 'manual_queue',
       response: 'Queued for Super Admin manual fulfillment',
+      customerNotice: 'Order queued for processing.',
       shouldRefund: false,
+      supplierCharged: false,
     };
   }
 
@@ -559,19 +697,26 @@ export async function dispatchOrderToSupplier(order, options = {}) {
   const shouldUseSupplierApi = Boolean(
     supplier &&
       supplier.base_url &&
-      (mode === 'api' || mode === 'auto' || fromVerifiedWebhook)
+      (mode === 'api' || mode === 'auto' || fromVerifiedWebhook || allowRetry)
   );
 
   if (shouldUseSupplierApi) {
     const secrets = [supplier.api_key, supplier.api_secret];
 
-    // 1. Idempotency check: never send the same order reference twice
-    if (order.supplier_dispatched_at || ['Delivered', 'Processing', 'Failed'].includes(order.status)) {
+    // 1. Idempotency check:
+    //    Never re-send Delivered, Processing, or Refunded orders, and never re-send already-dispatched
+    //    orders unless allowRetry is explicitly used for Awaiting approval / admin Retry order.
+    const canRetryOrder = allowRetry && ['Awaiting approval', 'Pending', 'Failed'].includes(order.status) && !order.refunded;
+    if (
+      ['Delivered', 'Processing', 'Refunded'].includes(order.status) ||
+      (!canRetryOrder && (order.supplier_dispatched_at || order.status === 'Failed'))
+    ) {
       return {
         blocked: true,
         status: order.status,
         source: order.fulfillment_source || supplier.name,
-        response: `Idempotency block: order ${order.order_code} was already dispatched and cannot be re-sent.`,
+        response: `Idempotency block: order ${order.order_code} (${order.status}) cannot be re-sent.`,
+        customerNotice: order.customer_notice || '',
         shouldRefund: false,
       };
     }
@@ -581,18 +726,34 @@ export async function dispatchOrderToSupplier(order, options = {}) {
     if (!/^(0\d{9}|233\d{9}|\d{9,15})$/.test(cleanPhone)) {
       const msg = `Invalid beneficiary phone number "${order.beneficiary_phone}" — order rejected before calling vendor.`;
       logApiActivity('supplier', supplier.name, '/validation/phone', 400, false, msg);
-      return { status: 'Failed', source: 'validation', response: msg, shouldRefund: true };
+      return {
+        status: 'Failed',
+        source: 'validation',
+        response: msg,
+        customerNotice: 'Invalid phone number; order has been refunded.',
+        shouldRefund: true,
+        supplierCharged: false,
+      };
     }
 
-    const { method, fullUrl, headers, bodyStr, mappedNetwork } = resolveSupplierOrderRequest(supplier, {
-      ...order,
-      beneficiary_phone: cleanPhone,
-    });
+    const attemptRef = attemptNumber > 0 ? `${order.order_code}-R${attemptNumber}` : order.order_code;
+    const { method, fullUrl, headers, bodyStr, mappedNetwork } = resolveSupplierOrderRequest(
+      supplier,
+      { ...order, beneficiary_phone: cleanPhone },
+      attemptRef
+    );
 
     if (!mappedNetwork) {
       const msg = `Missing network code mapping for "${order.network}" — configure network_map_json first.`;
       logApiActivity('supplier', supplier.name, '/validation/network', 400, false, msg);
-      return { status: 'Failed', source: 'validation', response: msg, shouldRefund: true };
+      return {
+        status: 'Failed',
+        source: 'validation',
+        response: msg,
+        customerNotice: 'Network configuration error; order has been refunded.',
+        shouldRefund: true,
+        supplierCharged: false,
+      };
     }
 
     // 3. Check supplier wallet balance before sending
@@ -604,30 +765,44 @@ export async function dispatchOrderToSupplier(order, options = {}) {
         status: 'Pending',
         source: `${supplier.name} (skipped: low balance)`,
         response: balCheck.reason,
+        customerNotice: 'Order is pending processing.',
         shouldRefund: false,
+        supplierCharged: false,
       };
     }
 
-    // 4. Atomic idempotency lock before network request so concurrent retries cannot double-deliver
+    // 4. Atomic idempotency lock before network request
     const lockTime = new Date().toISOString();
-    const lockRes = db
-      .prepare(
-        "UPDATE orders SET supplier_dispatched_at = ? WHERE id = ? AND (supplier_dispatched_at IS NULL OR supplier_dispatched_at = '')"
-      )
-      .run(lockTime, order.id);
-    if (lockRes.changes === 0) {
-      return {
-        blocked: true,
-        status: order.status,
-        source: order.fulfillment_source || supplier.name,
-        response: `Idempotency block: order ${order.order_code} already locked for dispatch.`,
-        shouldRefund: false,
-      };
+    if (!canRetryOrder) {
+      const lockRes = db
+        .prepare(
+          "UPDATE orders SET supplier_dispatched_at = ? WHERE id = ? AND (supplier_dispatched_at IS NULL OR supplier_dispatched_at = '')"
+        )
+        .run(lockTime, order.id);
+      if (lockRes.changes === 0) {
+        return {
+          blocked: true,
+          status: order.status,
+          source: order.fulfillment_source || supplier.name,
+          response: `Idempotency block: order ${order.order_code} already locked for dispatch.`,
+          customerNotice: order.customer_notice || '',
+          shouldRefund: false,
+        };
+      }
+    } else {
+      db.prepare('UPDATE orders SET supplier_dispatched_at = ? WHERE id = ?').run(lockTime, order.id);
     }
 
     // 5. Log request (without API key) and send with 15s timeout
     const safeBodyPreview = sanitizeLogText(method === 'GET' ? '' : bodyStr, secrets);
-    logApiActivity('supplier', supplier.name, `${method} ${fullUrl}`, 0, true, `Request ref=${order.order_code} payload=${safeBodyPreview.slice(0, 180)}`);
+    logApiActivity(
+      'supplier',
+      supplier.name,
+      `${method} ${fullUrl}`,
+      0,
+      true,
+      `Request ref=${attemptRef} payload=${safeBodyPreview.slice(0, 180)}`
+    );
 
     try {
       const res = await fetchWithTimeout(
@@ -652,11 +827,23 @@ export async function dispatchOrderToSupplier(order, options = {}) {
         `HTTP ${res.status} -> ${outcome.status}: ${safeText.slice(0, 200)}`
       );
 
+      if (outcome.status === 'Awaiting approval') {
+        createAdminNotification(
+          'awaiting_approval',
+          'MTN Number Awaiting Approval',
+          `Order ${order.order_code} (${order.network} ${order.package_label} to ${cleanPhone}) was skipped by ${supplier.name}: "${safeText.slice(0, 160)}". Will auto-retry every 10 minutes for up to 24 hours.`,
+          order.order_code
+        );
+      }
+
       return {
         status: outcome.status,
         source: supplier.name,
-        response: safeText.slice(0, 400) || outcome.reason,
+        response: safeText.slice(0, 800) || outcome.reason,
+        customerNotice: outcome.customerNotice,
+        awaitingApproval: outcome.awaitingApproval,
         shouldRefund: outcome.shouldRefund,
+        supplierCharged: outcome.supplierCharged,
       };
     } catch (err) {
       const safeErr = sanitizeLogText(err.message, secrets);
@@ -665,7 +852,9 @@ export async function dispatchOrderToSupplier(order, options = {}) {
         status: 'Pending',
         source: supplier.name,
         response: `Pending (${safeErr}). Never auto-resent; verify with vendor before manual action.`,
+        customerNotice: 'Order is pending confirmation from the network provider.',
         shouldRefund: false,
+        supplierCharged: false,
       };
     }
   }
@@ -676,6 +865,8 @@ export async function dispatchOrderToSupplier(order, options = {}) {
     status: 'Delivered',
     source: 'sandbox_auto',
     response: `Delivered ${order.package_label} (${order.network}) to ${order.beneficiary_phone} [Ref: ${generateCode('TX-', 6)}]`,
+    customerNotice: 'Your data bundle has been delivered!',
     shouldRefund: false,
+    supplierCharged: true,
   };
 }
