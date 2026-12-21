@@ -59,14 +59,14 @@ export const StorefrontPage: React.FC<{
         setCheckoutMsg(`Order ${res.order.order_code} placed! ${selectedPkg.network} ${selectedPkg.label} will be delivered to ${phone}.`);
         setSelectedPkg(null);
         setPhone('');
+      } else if (res.awaitingWebhook) {
+        setCheckoutMsg(`${res.displayText} (Ref: ${res.reference})`);
+        setSelectedPkg(null);
       } else if (res.authorizationUrl) {
         window.location.href = res.authorizationUrl;
       } else if (res.sandboxPrompt) {
         setSelectedPkg(null);
         setSandbox({ open: true, ref: res.reference, amount: Number(selectedPkg.price), provider: paymentMethod });
-      } else if (res.mode === 'manual_momo') {
-        setCheckoutMsg(`Manual MoMo ref ${res.reference}: send ${formatGHS(selectedPkg.price)} to ${res.manualDetails?.number} (${res.manualDetails?.network}).`);
-        setSelectedPkg(null);
       }
     } catch (err: any) {
       alert(err.message);

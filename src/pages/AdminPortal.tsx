@@ -434,7 +434,7 @@ export const AdminPortal: React.FC<{
     { id: 'users', label: 'Users & Agent Access', icon: Users },
     { id: 'stores', label: 'Agent Stores Control', icon: Store },
     { id: 'packages', label: 'Bundles & Margins', icon: Package },
-    { id: 'orders', label: 'Orders & MoMo Queue', icon: ShoppingCart },
+    { id: 'orders', label: 'Orders & Fulfillment', icon: ShoppingCart },
     { id: 'withdrawals', label: 'Withdrawals & Tickets', icon: Wallet },
     { id: 'integrations', label: 'Payment & API Hub', icon: Plug },
   ];
@@ -594,9 +594,9 @@ export const AdminPortal: React.FC<{
                 <div className="text-xs text-slate-500">Pending Withdrawals</div>
                 <div className="text-xl font-black text-amber-600 mt-1">{overview.queues.pendingWithdrawals}</div>
               </button>
-              <button onClick={() => setTab('orders')} className="bg-white rounded-2xl border border-slate-200 p-4 text-left hover:border-blue-400 cursor-pointer">
-                <div className="text-xs text-slate-500">Manual MoMo Confirmations</div>
-                <div className="text-xl font-black text-purple-600 mt-1">{overview.queues.pendingManualPayments}</div>
+              <button onClick={() => setTab('integrations')} className="bg-white rounded-2xl border border-slate-200 p-4 text-left hover:border-blue-400 cursor-pointer">
+                <div className="text-xs text-slate-500">Ghana MoMo Auto-Confirm</div>
+                <div className="text-sm font-black text-purple-600 mt-1">Paystack / Hubtel Webhooks</div>
               </button>
               <button onClick={() => setTab('withdrawals')} className="bg-white rounded-2xl border border-slate-200 p-4 text-left hover:border-blue-400 cursor-pointer">
                 <div className="text-xs text-slate-500">Open Complaints</div>
@@ -888,32 +888,9 @@ export const AdminPortal: React.FC<{
           </div>
         )}
 
-        {/* ORDERS & MANUAL MOMO TAB */}
+        {/* ORDERS & FULFILLMENT TAB */}
         {tab === 'orders' && (
           <div className="space-y-6">
-            {manualPayments.filter((m) => m.status === 'pending').length > 0 && (
-              <div className="bg-white rounded-2xl border border-amber-200 p-5 space-y-3">
-                <h3 className="font-bold text-sm text-amber-800">Manual Mobile Money Confirmations</h3>
-                {manualPayments.filter((m) => m.status === 'pending').map((m) => (
-                  <div key={m.id} className="p-3 rounded-xl bg-amber-50 border border-amber-100 flex items-center justify-between text-xs">
-                    <div>
-                      Ref: <b className="font-mono">{m.reference}</b> • {m.user_email || 'Guest'} • {m.purpose} • <b>{formatGHS(m.amount)}</b>
-                    </div>
-                    <button
-                      onClick={async () => {
-                        await api(`/api/admin/manual-payments/${m.reference}/approve`, { method: 'POST' });
-                        notify('Manual payment approved and fulfilled!');
-                        loadAll();
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer"
-                    >
-                      Confirm & Fulfill
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-
             <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
               <div className="p-4 border-b border-slate-100 font-bold text-sm">All Bundle Orders</div>
               <div className="overflow-x-auto">
@@ -1086,8 +1063,9 @@ export const AdminPortal: React.FC<{
                     onChange={(e) => setIntegrations({ ...integrations, settings: { ...integrations.settings, fulfillment_mode: e.target.value } })}
                     className="w-full px-3 py-2 rounded-xl border border-slate-200"
                   >
-                    <option value="sandbox">Sandbox Auto-Deliver (Instant Test)</option>
+                    <option value="auto">Auto (Active Supplier API if enabled, else Sandbox)</option>
                     <option value="api">Connected Supplier API (Live Auto-Fulfill)</option>
+                    <option value="sandbox">Sandbox Auto-Deliver (Test Only)</option>
                     <option value="manual">Manual Super Admin Queue</option>
                   </select>
                 </div>
@@ -1158,6 +1136,36 @@ export const AdminPortal: React.FC<{
                     className="w-full px-3 py-2 rounded-xl border border-slate-200"
                   />
                 </div>
+                <div>
+                  <label className="block font-semibold mb-1">Admin MoMo Network (Settlement / Payout)</label>
+                  <select
+                    value={integrations.settings.momo_network || 'MTN MoMo'}
+                    onChange={(e) => setIntegrations({ ...integrations, settings: { ...integrations.settings, momo_network: e.target.value } })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                  >
+                    <option value="MTN MoMo">MTN MoMo</option>
+                    <option value="Telecel Cash">Telecel Cash</option>
+                    <option value="AT Money">AT Money</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Admin MoMo Number</label>
+                  <input
+                    value={integrations.settings.momo_number || ''}
+                    onChange={(e) => setIntegrations({ ...integrations, settings: { ...integrations.settings, momo_number: e.target.value } })}
+                    placeholder="Enter your MoMo number (e.g. 024xxxxxxx)"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Admin MoMo Account Name</label>
+                  <input
+                    value={integrations.settings.momo_account_name || ''}
+                    onChange={(e) => setIntegrations({ ...integrations, settings: { ...integrations.settings, momo_account_name: e.target.value } })}
+                    placeholder="Enter registered MoMo account name"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                  />
+                </div>
               </div>
               <button
                 onClick={() => saveSettings(integrations.settings)}
@@ -1169,7 +1177,7 @@ export const AdminPortal: React.FC<{
 
             <div className="space-y-4">
               <h3 className="font-bold text-base flex items-center gap-2 text-slate-900">
-                <CreditCard className="w-5 h-5 text-blue-600" /> Payment Platforms (Paystack, Flutterwave, Custom API, MoMo)
+                <CreditCard className="w-5 h-5 text-blue-600" /> Automatic Payment Platforms (Paystack & Hubtel Ghana MoMo)
               </h3>
               <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
                 {integrations.gateways.map((gw: any, idx: number) => (
@@ -1179,6 +1187,9 @@ export const AdminPortal: React.FC<{
                         <h4 className="font-extrabold text-sm text-slate-900">{gw.display_name}</h4>
                         {gw.provider === 'paystack' && (
                           <p className="text-[11px] text-slate-400">Webhook URL: <code>{window.location.origin}/api/payments/paystack/webhook</code></p>
+                        )}
+                        {gw.provider === 'hubtel' && (
+                          <p className="text-[11px] text-slate-400">Webhook URL: <code>{window.location.origin}/api/payments/hubtel/webhook</code></p>
                         )}
                       </div>
                       <label className="flex items-center gap-2 font-bold">
