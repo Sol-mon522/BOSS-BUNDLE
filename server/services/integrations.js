@@ -2,36 +2,99 @@ import crypto from 'node:crypto';
 import { db, getSettingsMap, logApiActivity, createAdminNotification } from '../db.js';
 import { generateCode } from '../auth.js';
 
+export function getPaystackCredentials(dbCfg = {}) {
+  const secretKey = String(process.env.PAYSTACK_SECRET_KEY || dbCfg.secretKey || '').trim();
+  const publicKey = String(process.env.PAYSTACK_PUBLIC_KEY || dbCfg.publicKey || '').trim();
+  const webhookSecret = String(process.env.PAYSTACK_WEBHOOK_SECRET || secretKey || dbCfg.webhookSecret || '').trim();
+  const currency = String(process.env.PAYSTACK_CURRENCY || dbCfg.currency || 'GHS').trim().toUpperCase() || 'GHS';
+  return {
+    secretKey,
+    publicKey,
+    webhookSecret,
+    currency,
+    envConfigured: Boolean(String(process.env.PAYSTACK_SECRET_KEY || '').trim()),
+  };
+}
+
 export function getGateway(provider) {
   const row = db.prepare('SELECT * FROM payment_gateways WHERE provider = ?').get(provider);
   if (!row) return null;
+  const dbCfg = JSON.parse(row.config_json || '{}');
+  if (provider === 'paystack') {
+    const creds = getPaystackCredentials(dbCfg);
+    return {
+      ...row,
+      enabled: creds.secretKey ? 1 : row.enabled,
+      mode: creds.secretKey.startsWith('sk_live_') ? 'live' : creds.secretKey.startsWith('sk_test_') ? 'test' : row.mode,
+      config: {
+        ...dbCfg,
+        publicKey: creds.publicKey,
+        secretKey: creds.secretKey,
+        webhookSecret: creds.webhookSecret,
+        currency: creds.currency,
+      },
+      envConfigured: creds.envConfigured,
+    };
+  }
   return {
     ...row,
-    config: JSON.parse(row.config_json || '{}'),
+    config: dbCfg,
   };
 }
 
 export function getEnabledGatewaysPublic() {
   const rows = db
-    .prepare("SELECT provider, display_name, enabled, mode, config_json FROM payment_gateways WHERE enabled = 1 AND provider != 'manual_momo'")
+    .prepare("SELECT provider, display_name, enabled, mode, config_json FROM payment_gateways WHERE provider != 'manual_momo'")
     .all();
-  return rows.map((r) => {
-    const cfg = JSON.parse(r.config_json || '{}');
-    return {
-      provider: r.provider,
-      display_name: r.display_name,
-      mode: r.mode,
-      publicKey: cfg.publicKey || '',
-      hasLiveKeys: Boolean(cfg.secretKey || cfg.apiKey || (cfg.clientId && cfg.clientSecret)),
-      supportsDirectMomo: r.provider === 'paystack' || r.provider === 'hubtel',
-    };
-  });
+  return rows
+    .map((r) => {
+      const cfg = JSON.parse(r.config_json || '{}');
+      if (r.provider === 'paystack') {
+        const creds = getPaystackCredentials(cfg);
+        const enabled = Boolean(r.enabled || creds.secretKey);
+        if (!enabled) return null;
+        return {
+          provider: r.provider,
+          display_name: r.display_name,
+          mode: creds.secretKey.startsWith('sk_live_') ? 'live' : creds.secretKey ? 'test' : r.mode,
+          publicKey: creds.publicKey,
+          hasLiveKeys: Boolean(creds.secretKey && creds.secretKey.startsWith('sk_')),
+          supportsDirectMomo: true,
+        };
+      }
+      if (!r.enabled) return null;
+      return {
+        provider: r.provider,
+        display_name: r.display_name,
+        mode: r.mode,
+        publicKey: cfg.publicKey || '',
+        hasLiveKeys: Boolean(cfg.secretKey || cfg.apiKey || (cfg.clientId && cfg.clientSecret)),
+        supportsDirectMomo: r.provider === 'hubtel',
+      };
+    })
+    .filter(Boolean);
 }
 
-function mapGhanaMomoProvider(network = '') {
+function normalizeGhanaMomoPhone(phone = '') {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.startsWith('233') && digits.length === 12) {
+    return `0${digits.slice(3)}`;
+  }
+  if (digits.length === 9 && /^[25]/.test(digits)) {
+    return `0${digits}`;
+  }
+  return digits;
+}
+
+export function mapGhanaMomoProvider(network = '', phone = '') {
   const n = String(network).toLowerCase();
   if (n.includes('telecel') || n.includes('vodafone') || n === 'vod') return 'vod';
-  if (n.includes('at') || n.includes('airtel') || n.includes('tigo') || n === 'atl') return 'atl';
+  if (n.includes('at') || n.includes('airtel') || n.includes('tigo') || n.includes('ishare') || n.includes('bigtime') || n === 'atl') return 'atl';
+  if (n.includes('mtn')) return 'mtn';
+
+  const local = normalizeGhanaMomoPhone(phone);
+  if (/^0(20|50)/.test(local)) return 'vod';
+  if (/^0(26|27|56|57)/.test(local)) return 'atl';
   return 'mtn';
 }
 
@@ -49,15 +112,22 @@ export async function initializePayment({ provider, email, amount, reference, ca
 
   const cfg = gw.config;
 
-  // PAYSTACK REAL API (Ghana Mobile Money + Card)
+  // PAYSTACK REAL API (Ghana Mobile Money + Card) using Render env vars first
   if (provider === 'paystack') {
-    if (cfg.secretKey && cfg.secretKey.startsWith('sk_')) {
-      try {
-        // Direct Mobile Money prompt on customer's phone when momoPhone is provided
-        if (metadata.directMomo && metadata.momoPhone) {
-          const cleanMomo = String(metadata.momoPhone).replace(/\D/g, '');
-          const momoProvider = mapGhanaMomoProvider(metadata.momoNetwork);
-          const chargeRes = await fetchWithTimeout('https://api.paystack.co/charge', {
+    if (!cfg.secretKey || !cfg.secretKey.startsWith('sk_')) {
+      throw new Error('Live Paystack secret key (PAYSTACK_SECRET_KEY) is not configured on the server.');
+    }
+    try {
+      // Direct Mobile Money prompt on customer's phone (MTN, Telecel, AirtelTigo)
+      if (metadata.directMomo && metadata.momoPhone) {
+        const cleanMomo = normalizeGhanaMomoPhone(metadata.momoPhone);
+        if (!/^0\d{9}$/.test(cleanMomo)) {
+          throw new Error('Enter a valid 10-digit Ghana Mobile Money number (e.g. 024xxxxxxx, 020xxxxxxx, 027xxxxxxx).');
+        }
+        const momoProvider = mapGhanaMomoProvider(metadata.momoNetwork, cleanMomo);
+        const chargeRes = await fetchWithTimeout(
+          'https://api.paystack.co/charge',
+          {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${cfg.secretKey}`,
@@ -68,28 +138,49 @@ export async function initializePayment({ provider, email, amount, reference, ca
               amount: Math.round(Number(amount) * 100),
               currency: cfg.currency || 'GHS',
               reference,
+              callback_url: callbackUrl,
               mobile_money: {
                 phone: cleanMomo,
                 provider: momoProvider,
               },
-              metadata,
+              metadata: {
+                ...metadata,
+                momoPhone: cleanMomo,
+                momoProvider,
+              },
             }),
-          }, 15000);
-          const chargeData = await chargeRes.json();
-          logApiActivity('payment', 'paystack', '/charge (mobile_money)', chargeRes.status, Boolean(chargeData.status), chargeData.message || 'MoMo charge initiated');
-          if (!chargeRes.ok || !chargeData.status) {
-            throw new Error(chargeData.message || 'Paystack Mobile Money charge failed');
-          }
-          return {
-            mode: 'paystack_momo_prompt',
-            reference: chargeData.data?.reference || reference,
-            displayText: chargeData.data?.display_text || 'Approve the Mobile Money prompt on your phone. Order fulfills automatically on confirmation.',
-            status: chargeData.data?.status || 'send_otp',
-            awaitingWebhook: true,
-          };
+          },
+          15000
+        );
+        const chargeData = await chargeRes.json().catch(() => ({}));
+        const chargeStatus = String(chargeData.data?.status || '').toLowerCase();
+        logApiActivity(
+          'payment',
+          'paystack',
+          '/charge (mobile_money)',
+          chargeRes.status,
+          Boolean(chargeRes.ok && chargeData.status && chargeStatus !== 'failed'),
+          sanitizeLogText(chargeData.data?.gateway_response || chargeData.message || chargeStatus || 'MoMo charge initiated', [cfg.secretKey])
+        );
+        if (!chargeRes.ok || !chargeData.status || chargeStatus === 'failed') {
+          throw new Error(chargeData.data?.gateway_response || chargeData.message || 'Paystack Mobile Money charge failed');
         }
+        return {
+          mode: 'paystack_momo_prompt',
+          reference: chargeData.data?.reference || reference,
+          displayText:
+            chargeData.data?.display_text ||
+            `Payment prompt sent to ${cleanMomo}. Approve on your phone; your order will process automatically once Paystack confirms.`,
+          status: chargeStatus || 'pay_offline',
+          requiresOtp: chargeStatus === 'send_otp',
+          authorizationUrl: chargeStatus === 'open_url' ? chargeData.data?.url || '' : '',
+          awaitingWebhook: true,
+        };
+      }
 
-        const res = await fetchWithTimeout('https://api.paystack.co/transaction/initialize', {
+      const res = await fetchWithTimeout(
+        'https://api.paystack.co/transaction/initialize',
+        {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${cfg.secretKey}`,
@@ -99,38 +190,31 @@ export async function initializePayment({ provider, email, amount, reference, ca
             email,
             amount: Math.round(Number(amount) * 100), // pesewas
             currency: cfg.currency || 'GHS',
-            channels: ['mobile_money', 'card'],
+            channels: ['mobile_money'],
             reference,
             callback_url: callbackUrl,
             metadata,
           }),
-        }, 15000);
-        const data = await res.json();
-        logApiActivity('payment', 'paystack', '/transaction/initialize', res.status, Boolean(data.status), data.message || 'Initialized');
-        if (!res.ok || !data.status) {
-          throw new Error(data.message || 'Paystack initialization failed');
-        }
-        return {
-          mode: 'paystack_live',
-          authorizationUrl: data.data.authorization_url,
-          accessCode: data.data.access_code,
-          reference: data.data.reference,
-          publicKey: cfg.publicKey || '',
-        };
-      } catch (err) {
-        logApiActivity('payment', 'paystack', '/transaction/initialize', 500, false, sanitizeLogText(err.message, [cfg.secretKey]));
-        throw err;
+        },
+        15000
+      );
+      const data = await res.json().catch(() => ({}));
+      logApiActivity('payment', 'paystack', '/transaction/initialize', res.status, Boolean(res.ok && data.status), data.message || 'Initialized');
+      if (!res.ok || !data.status) {
+        throw new Error(data.message || 'Paystack initialization failed');
       }
+      return {
+        mode: 'paystack_live',
+        authorizationUrl: data.data.authorization_url,
+        accessCode: data.data.access_code,
+        reference: data.data.reference,
+        publicKey: cfg.publicKey || '',
+        awaitingWebhook: true,
+      };
+    } catch (err) {
+      logApiActivity('payment', 'paystack', '/transaction/initialize', 500, false, sanitizeLogText(err.message, [cfg.secretKey]));
+      throw err;
     }
-
-    // Sandbox simulated Paystack checkout when no sk_ key is entered yet
-    logApiActivity('payment', 'paystack', '/sandbox/initialize', 200, true, `Sandbox checkout ready for ${reference} (GHS ${amount})`);
-    return {
-      mode: 'sandbox',
-      reference,
-      publicKey: cfg.publicKey || 'pk_test_boss_bundle_sandbox',
-      sandboxPrompt: true,
-    };
   }
 
   // HUBTEL ONLINE CHECKOUT (Ghana Mobile Money)
@@ -237,20 +321,33 @@ export async function verifyExternalPayment(provider, reference) {
   if (!gw) throw new Error('Unknown payment provider');
   const cfg = gw.config;
 
-  if (provider === 'paystack' && cfg.secretKey && cfg.secretKey.startsWith('sk_')) {
+  if (provider === 'paystack') {
+    if (!cfg.secretKey || !cfg.secretKey.startsWith('sk_')) {
+      throw new Error('Live Paystack secret key (PAYSTACK_SECRET_KEY) is not configured on the server.');
+    }
     const res = await fetchWithTimeout(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
       headers: { Authorization: `Bearer ${cfg.secretKey}` },
     }, 15000);
-    const data = await res.json();
-    logApiActivity('payment', 'paystack', `/transaction/verify/${reference}`, res.status, Boolean(data.status && data.data?.status === 'success'), data.message || 'Verified');
-    if (!data.status || data.data?.status !== 'success') {
+    const data = await res.json().catch(() => ({}));
+    const ok = Boolean(res.ok && data.status && data.data?.status === 'success');
+    logApiActivity(
+      'payment',
+      'paystack',
+      `/transaction/verify/${reference}`,
+      res.status,
+      ok,
+      sanitizeLogText(data.data?.gateway_response || data.message || 'Verified', [cfg.secretKey])
+    );
+    if (!ok) {
       throw new Error(data.data?.gateway_response || data.message || 'Payment not verified on Paystack');
     }
     return {
       verified: true,
       amount: Number(data.data.amount) / 100,
+      currency: String(data.data.currency || 'GHS').toUpperCase(),
       reference: data.data.reference,
       channel: data.data.channel || 'mobile_money',
+      gatewayResponse: data.data.gateway_response || '',
     };
   }
 
@@ -301,10 +398,51 @@ export async function verifyExternalPayment(provider, reference) {
   };
 }
 
-export function verifyPaystackWebhookSignature(rawBody, signature, secretKey) {
-  if (!secretKey || !signature) return false;
-  const hash = crypto.createHmac('sha512', secretKey).update(rawBody).digest('hex');
-  return hash === signature;
+export async function submitPaystackChargeOtp(reference, otp) {
+  const { secretKey } = getPaystackCredentials(getGateway('paystack')?.config || {});
+  if (!secretKey || !secretKey.startsWith('sk_')) {
+    throw new Error('Live Paystack secret key (PAYSTACK_SECRET_KEY) is not configured on the server.');
+  }
+  const res = await fetchWithTimeout(
+    'https://api.paystack.co/charge/submit_otp',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ reference, otp: String(otp || '').trim() }),
+    },
+    15000
+  );
+  const data = await res.json().catch(() => ({}));
+  logApiActivity(
+    'payment',
+    'paystack',
+    '/charge/submit_otp',
+    res.status,
+    Boolean(res.ok && data.status),
+    sanitizeLogText(data.message || 'OTP submitted', [secretKey])
+  );
+  if (!res.ok || !data.status) {
+    throw new Error(data.data?.gateway_response || data.message || 'Paystack OTP submission failed');
+  }
+  return {
+    ok: true,
+    status: String(data.data?.status || 'pending'),
+    displayText: data.data?.display_text || data.message || 'OTP accepted. Approve any remaining prompt on your phone.',
+  };
+}
+
+export function verifyPaystackWebhookSignature(rawBody, signature, secretKeyOverride = '') {
+  const secretKey = String(secretKeyOverride || getPaystackCredentials(getGateway('paystack')?.config || {}).webhookSecret || '').trim();
+  const sig = String(signature || '').trim().toLowerCase();
+  if (!secretKey || !sig) return false;
+  const computed = crypto.createHmac('sha512', secretKey).update(rawBody).digest('hex').toLowerCase();
+  const a = Buffer.from(computed, 'utf8');
+  const b = Buffer.from(sig, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 export function buildSupplierAuthHeaders(supplier, includeJsonContentType = true) {
@@ -566,12 +704,12 @@ export function classifyVendorResponse(httpStatus, ok, responseText) {
   };
 }
 
-export async function refundPaystackTransaction(reference, amountGhs) {
-  const gw = getGateway('paystack');
-  const secretKey = gw?.config?.secretKey || '';
+export async function refundPaystackTransaction(reference, amountGhs, merchantNote = 'Refund: order could not be delivered') {
+  const creds = getPaystackCredentials(getGateway('paystack')?.config || {});
+  const secretKey = creds.secretKey;
   if (!secretKey || !secretKey.startsWith('sk_')) {
-    logApiActivity('payment', 'paystack', '/sandbox/refund', 200, true, `Sandbox Paystack refund issued for ${reference} (GHS ${amountGhs})`);
-    return { ok: true, mode: 'sandbox', refundReference: `SBX-RF-${generateCode('', 8)}` };
+    logApiActivity('payment', 'paystack', '/refund', 400, false, `Cannot refund ${reference}: PAYSTACK_SECRET_KEY not configured`);
+    return { ok: false, error: 'PAYSTACK_SECRET_KEY is not configured for Paystack refund.' };
   }
 
   try {
@@ -586,20 +724,27 @@ export async function refundPaystackTransaction(reference, amountGhs) {
         body: JSON.stringify({
           transaction: reference,
           amount: Math.round(Number(amountGhs) * 100),
-          currency: gw?.config?.currency || 'GHS',
-          merchant_note: 'Auto-refund: MTN number not approved within 24 hours',
+          currency: creds.currency || 'GHS',
+          merchant_note: merchantNote,
         }),
       },
       15000
     );
     const data = await res.json().catch(() => ({}));
-    logApiActivity('payment', 'paystack', '/refund', res.status, Boolean(res.ok && data.status), data.message || `HTTP ${res.status}`);
+    logApiActivity(
+      'payment',
+      'paystack',
+      '/refund',
+      res.status,
+      Boolean(res.ok && data.status),
+      sanitizeLogText(data.message || `HTTP ${res.status}`, [secretKey])
+    );
     if (!res.ok || !data.status) {
       return { ok: false, error: data.message || `Paystack refund failed (HTTP ${res.status})` };
     }
     return {
       ok: true,
-      mode: 'paystack_live',
+      mode: secretKey.startsWith('sk_live_') ? 'paystack_live' : 'paystack_test',
       refundReference: String(data.data?.id || data.data?.transaction?.reference || reference),
     };
   } catch (err) {
