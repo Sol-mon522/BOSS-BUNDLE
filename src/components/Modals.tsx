@@ -122,9 +122,12 @@ export const BuyBundleModal: React.FC<BuyModalProps> = ({
 }) => {
   const [phone, setPhone] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('wallet');
+  const [directMomo, setDirectMomo] = useState(false);
+  const [momoNetwork, setMomoNetwork] = useState('MTN MoMo');
+  const [momoPhone, setMomoPhone] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [manualInfo, setManualInfo] = useState<{ reference: string; details: any } | null>(null);
+  const [promptInfo, setPromptInfo] = useState<{ reference: string; text: string } | null>(null);
 
   if (!pkg) return null;
 
@@ -139,6 +142,9 @@ export const BuyBundleModal: React.FC<BuyModalProps> = ({
         body: JSON.stringify({
           items: [{ packageId: pkg.id, beneficiaryPhone: phone }],
           paymentMethod,
+          directMomo: paymentMethod === 'paystack' && directMomo,
+          momoNetwork,
+          momoPhone,
         }),
       });
 
@@ -148,8 +154,8 @@ export const BuyBundleModal: React.FC<BuyModalProps> = ({
         return;
       }
 
-      if (res.mode === 'manual_momo') {
-        setManualInfo({ reference: res.reference, details: res.manualDetails });
+      if (res.awaitingWebhook) {
+        setPromptInfo({ reference: res.reference, text: res.displayText });
         return;
       }
 
@@ -179,32 +185,34 @@ export const BuyBundleModal: React.FC<BuyModalProps> = ({
               Buy {pkg.label} — {formatGHS(pkg.price)}
             </h3>
           </div>
-          <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer">
+          <button onClick={() => { setPromptInfo(null); onClose(); }} className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer">
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {manualInfo ? (
+        {promptInfo ? (
           <div className="p-6 space-y-4">
-            <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 space-y-2 text-sm">
-              <p className="font-bold text-amber-900">Complete Manual Mobile Money Transfer</p>
-              <p className="text-xs text-amber-800">{manualInfo.details?.instructions}</p>
-              <div className="text-xs space-y-1 pt-1 text-slate-700">
-                <div>Network: <b>{manualInfo.details?.network}</b></div>
-                <div>Number: <b>{manualInfo.details?.number}</b></div>
-                <div>Name: <b>{manualInfo.details?.accountName}</b></div>
-                <div>Amount: <b>{formatGHS(pkg.price)}</b></div>
-                <div>Reference: <b className="font-mono">{manualInfo.reference}</b></div>
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-4 space-y-2 text-sm">
+              <p className="font-bold text-emerald-900">Mobile Money Prompt Sent</p>
+              <p className="text-xs text-emerald-800">{promptInfo.text}</p>
+              <div className="text-xs text-slate-700">
+                Reference: <b className="font-mono">{promptInfo.reference}</b>
               </div>
             </div>
             <button
-              onClick={() => {
-                onSuccess(`Manual MoMo order recorded (${manualInfo.reference}). Super Admin will confirm shortly.`);
-                onClose();
+              onClick={async () => {
+                try {
+                  await api('/api/payments/verify', { method: 'POST', body: JSON.stringify({ reference: promptInfo.reference }) });
+                  setPromptInfo(null);
+                  onSuccess(`Payment confirmed & order dispatched (${promptInfo.reference})!`);
+                  onClose();
+                } catch (err: any) {
+                  setError(err.message);
+                }
               }}
-              className="w-full py-2.5 rounded-xl bg-blue-600 text-white font-bold text-sm cursor-pointer"
+              className="w-full py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-sm cursor-pointer"
             >
-              I Have Sent the Payment
+              I Have Approved the MoMo Prompt
             </button>
           </div>
         ) : (
@@ -259,12 +267,46 @@ export const BuyBundleModal: React.FC<BuyModalProps> = ({
                       <span className="text-sm font-semibold text-slate-800">{gw.display_name}</span>
                     </div>
                     <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">
-                      {gw.hasLiveKeys ? 'Live API' : gw.mode}
+                      {gw.hasLiveKeys ? 'Auto MoMo' : gw.mode}
                     </span>
                   </label>
                 ))}
               </div>
             </div>
+
+            {paymentMethod === 'paystack' && gateways.find((g) => g.provider === 'paystack')?.hasLiveKeys && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+                <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={directMomo}
+                    onChange={(e) => setDirectMomo(e.target.checked)}
+                  />
+                  Send direct Ghana Mobile Money prompt to my phone
+                </label>
+                {directMomo && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={momoNetwork}
+                      onChange={(e) => setMomoNetwork(e.target.value)}
+                      className="px-2.5 py-2 rounded-lg border border-slate-200 bg-white"
+                    >
+                      <option value="MTN MoMo">MTN MoMo</option>
+                      <option value="Telecel Cash">Telecel Cash</option>
+                      <option value="AT Money">AT Money</option>
+                    </select>
+                    <input
+                      type="tel"
+                      required
+                      value={momoPhone}
+                      onChange={(e) => setMomoPhone(e.target.value)}
+                      placeholder="MoMo number"
+                      className="px-2.5 py-2 rounded-lg border border-slate-200 bg-white"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             {error && <div className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg p-2.5">{error}</div>}
 
@@ -301,7 +343,6 @@ export const AddFundsModal: React.FC<AddFundsModalProps> = ({
   const [provider, setProvider] = useState(gateways[0]?.provider || 'paystack');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [manualInfo, setManualInfo] = useState<{ reference: string; details: any } | null>(null);
 
   if (!open) return null;
 
@@ -315,10 +356,6 @@ export const AddFundsModal: React.FC<AddFundsModalProps> = ({
         body: JSON.stringify({ amount: Number(amount), provider }),
       });
 
-      if (res.mode === 'manual_momo') {
-        setManualInfo({ reference: res.reference, details: res.manualDetails });
-        return;
-      }
       if (res.authorizationUrl) {
         window.location.href = res.authorizationUrl;
         return;
@@ -342,37 +379,12 @@ export const AddFundsModal: React.FC<AddFundsModalProps> = ({
             <Wallet className="w-5 h-5" />
             <h3 className="text-lg font-extrabold">Add Funds to Wallet</h3>
           </div>
-          <button onClick={() => { setManualInfo(null); onClose(); }} className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer">
+          <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer">
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {manualInfo ? (
-          <div className="p-6 space-y-4">
-            <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 space-y-2 text-sm">
-              <p className="font-bold text-amber-900">Manual Mobile Money Top-Up</p>
-              <p className="text-xs text-amber-800">{manualInfo.details?.instructions}</p>
-              <div className="text-xs space-y-1 text-slate-700">
-                <div>Network: <b>{manualInfo.details?.network}</b></div>
-                <div>Number: <b>{manualInfo.details?.number}</b></div>
-                <div>Name: <b>{manualInfo.details?.accountName}</b></div>
-                <div>Amount: <b>{formatGHS(amount)}</b></div>
-                <div>Reference: <b className="font-mono">{manualInfo.reference}</b></div>
-              </div>
-            </div>
-            <button
-              onClick={() => {
-                setManualInfo(null);
-                onSuccess(`Manual deposit submitted (${manualInfo.reference}). Super Admin will confirm and credit your wallet.`);
-                onClose();
-              }}
-              className="w-full py-2.5 rounded-xl bg-blue-600 text-white font-bold text-sm cursor-pointer"
-            >
-              Done
-            </button>
-          </div>
-        ) : (
-          <form onSubmit={handleTopup} className="p-6 space-y-4">
+        <form onSubmit={handleTopup} className="p-6 space-y-4">
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1.5">Amount (GHS)</label>
               <input
@@ -423,7 +435,6 @@ export const AddFundsModal: React.FC<AddFundsModalProps> = ({
               {loading ? 'Connecting...' : `Proceed to Pay ${formatGHS(amount)}`}
             </button>
           </form>
-        )}
       </div>
     </div>
   );
