@@ -237,6 +237,29 @@ export function joinSupplierUrl(baseUrl, pathPart = '') {
   return `${cleanBase}${cleanPath.startsWith('/') ? '' : '/'}${cleanPath}`;
 }
 
+export function resolveSupplierOrderRequest(supplier, order) {
+  const networkMap = JSON.parse(supplier.network_map_json || '{}');
+  const mappedNetwork = networkMap[order.network] || order.network;
+
+  const applyVars = (tpl) =>
+    String(tpl || '')
+      .replaceAll('{{network}}', order.network)
+      .replaceAll('{{network_code}}', mappedNetwork)
+      .replaceAll('{{volume_gb}}', String(order.volume_gb))
+      .replaceAll('{{volume_mb}}', String(Number(order.volume_gb) * 1000))
+      .replaceAll('{{package_label}}', order.package_label)
+      .replaceAll('{{phone}}', order.beneficiary_phone)
+      .replaceAll('{{reference}}', order.order_code);
+
+  const method = (supplier.http_method || 'POST').toUpperCase();
+  const bodyStr = applyVars(supplier.payload_template || '{}');
+  const resolvedEndpoint = applyVars(supplier.endpoint_path || '/orders');
+  const headers = buildSupplierAuthHeaders(supplier, method !== 'GET');
+  const fullUrl = joinSupplierUrl(supplier.base_url, resolvedEndpoint);
+
+  return { method, fullUrl, headers, bodyStr };
+}
+
 /**
  * Dispatch an order to the active Data Bundle Supplier API (or sandbox/manual queue).
  */
@@ -256,28 +279,11 @@ export async function dispatchOrderToSupplier(order) {
 
   if (mode === 'api' && supplier && supplier.base_url) {
     try {
-      const networkMap = JSON.parse(supplier.network_map_json || '{}');
-      const mappedNetwork = networkMap[order.network] || order.network;
-
-      const applyVars = (tpl) =>
-        String(tpl || '')
-          .replaceAll('{{network}}', order.network)
-          .replaceAll('{{network_code}}', mappedNetwork)
-          .replaceAll('{{volume_gb}}', String(order.volume_gb))
-          .replaceAll('{{volume_mb}}', String(Number(order.volume_gb) * 1000))
-          .replaceAll('{{package_label}}', order.package_label)
-          .replaceAll('{{phone}}', order.beneficiary_phone)
-          .replaceAll('{{reference}}', order.order_code);
-
-      const bodyStr = applyVars(supplier.payload_template || '{}');
-      const resolvedEndpoint = applyVars(supplier.endpoint_path || '/orders');
-      const headers = buildSupplierAuthHeaders(supplier, (supplier.http_method || 'POST') !== 'GET');
-
-      const fullUrl = joinSupplierUrl(supplier.base_url, resolvedEndpoint);
+      const { method, fullUrl, headers, bodyStr } = resolveSupplierOrderRequest(supplier, order);
       const res = await fetch(fullUrl, {
-        method: supplier.http_method || 'POST',
+        method,
         headers,
-        body: supplier.http_method === 'GET' ? undefined : bodyStr,
+        body: method === 'GET' ? undefined : bodyStr,
       });
       const text = await res.text();
       logApiActivity('supplier', supplier.name, fullUrl, res.status, res.ok, text.slice(0, 220));
