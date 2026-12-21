@@ -291,6 +291,7 @@ export const AdminPortal: React.FC<{
           apiSecret: sup.api_secret,
           endpointPath: sup.endpoint_path,
           testEndpointPath: sup.test_endpoint_path || '',
+          balanceEndpointPath: sup.balance_endpoint_path || '',
           httpMethod: sup.http_method,
           payloadTemplate: sup.payload_template,
           networkMap: sup.network_map,
@@ -318,6 +319,7 @@ export const AdminPortal: React.FC<{
           apiSecret: sup.api_secret,
           endpointPath: sup.endpoint_path,
           testEndpointPath: sup.test_endpoint_path || '',
+          balanceEndpointPath: sup.balance_endpoint_path || '',
           httpMethod: sup.http_method,
           payloadTemplate: sup.payload_template,
           networkMap: sup.network_map,
@@ -361,6 +363,7 @@ export const AdminPortal: React.FC<{
           apiSecret: orderTestTarget.api_secret,
           endpointPath: orderTestTarget.endpoint_path,
           testEndpointPath: orderTestTarget.test_endpoint_path || '',
+          balanceEndpointPath: orderTestTarget.balance_endpoint_path || '',
           httpMethod: orderTestTarget.http_method,
           payloadTemplate: orderTestTarget.payload_template,
           networkMap: orderTestTarget.network_map,
@@ -1315,7 +1318,7 @@ export const AdminPortal: React.FC<{
                       />
                     </div>
                     <div>
-                      <label className="block font-semibold text-slate-500 mb-1">Test Path (GET) — avoids 404 on base URL</label>
+                      <label className="block font-semibold text-slate-500 mb-1">Test Path (GET)</label>
                       <input
                         value={sup.test_endpoint_path || ''}
                         onChange={(e) => {
@@ -1323,7 +1326,20 @@ export const AdminPortal: React.FC<{
                           next[idx] = { ...sup, test_endpoint_path: e.target.value };
                           setIntegrations({ ...integrations, suppliers: next });
                         }}
-                        placeholder="/packages or /wallet/balance"
+                        placeholder="/packages or /balance"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-500 mb-1">Balance Path (GET) — pre-order check</label>
+                      <input
+                        value={sup.balance_endpoint_path || ''}
+                        onChange={(e) => {
+                          const next = [...integrations.suppliers];
+                          next[idx] = { ...sup, balance_endpoint_path: e.target.value };
+                          setIntegrations({ ...integrations, suppliers: next });
+                        }}
+                        placeholder="/wallet/balance (optional)"
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
                       />
                     </div>
@@ -1514,7 +1530,8 @@ export const AdminPortal: React.FC<{
 
             <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
               This sends a real <b>{orderTestTarget.http_method || 'POST'}</b> request to{' '}
-              <code className="font-mono font-bold">{orderTestTarget.base_url}{orderTestTarget.endpoint_path}</code>.
+              <code className="font-mono font-bold">{orderTestTarget.base_url}</code> +{' '}
+              <code className="font-mono font-bold">{orderTestTarget.endpoint_path}</code> (duplicate prefixes stripped automatically).
               Use your vendor's sandbox/test API key if you do not want to place a live order.
             </div>
 
@@ -1543,6 +1560,11 @@ export const AdminPortal: React.FC<{
                 <div className="font-bold">
                   HTTP {orderTestResult.status} — {orderTestResult.message}
                 </div>
+                {orderTestResult.url && (
+                  <div className="text-[11px] font-mono break-all">
+                    <b>Final URL:</b> {orderTestResult.method || 'POST'} {orderTestResult.url}
+                  </div>
+                )}
                 {orderTestResult.sentBody && (
                   <div>
                     <div className="font-semibold opacity-75">Sent JSON Body:</div>
