@@ -230,21 +230,163 @@ export function buildSupplierAuthHeaders(supplier, includeJsonContentType = true
   return headers;
 }
 
+export function sanitizeLogText(text, secrets = []) {
+  let clean = String(text || '');
+  for (const s of secrets) {
+    if (s && String(s).length >= 3) {
+      clean = clean.split(String(s)).join('***REDACTED***');
+    }
+  }
+  clean = clean.replace(/(Bearer\s+|Basic\s+)[A-Za-z0-9._\-+/=]+/gi, '$1***REDACTED***');
+  return clean;
+}
+
+export async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)} seconds`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function joinSupplierUrl(baseUrl, pathPart = '') {
-  const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
-  const cleanPath = String(pathPart || '').trim();
-  if (!cleanPath || cleanPath === '/') return cleanBase;
-  return `${cleanBase}${cleanPath.startsWith('/') ? '' : '/'}${cleanPath}`;
+  const rawBase = String(baseUrl || '').trim();
+  const rawPath = String(pathPart || '').trim();
+  if (!rawBase && !rawPath) return '';
+
+  // If pathPart is already a full URL, normalize duplicate slashes in its pathname
+  if (/^https?:\/\//i.test(rawPath)) {
+    const u = new URL(rawPath);
+    u.pathname = u.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+    return u.toString();
+  }
+
+  const parsedBase = new URL(rawBase);
+  const basePath = parsedBase.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+
+  let cleanPath = rawPath.replace(/\/{2,}/g, '/');
+  if (!cleanPath || cleanPath === '/') {
+    return `${parsedBase.origin}${basePath}`;
+  }
+  if (!cleanPath.startsWith('/')) {
+    cleanPath = `/${cleanPath}`;
+  }
+  cleanPath = cleanPath.replace(/\/{2,}/g, '/');
+
+  // Strip duplicated prefix when baseUrl path and pathPart overlap (e.g. both have /api/v1)
+  if (basePath && basePath !== '/') {
+    const baseLower = basePath.toLowerCase();
+    const pathLower = cleanPath.toLowerCase();
+    if (pathLower === baseLower) {
+      cleanPath = '';
+    } else if (pathLower.startsWith(`${baseLower}/`)) {
+      cleanPath = cleanPath.slice(basePath.length);
+    } else {
+      // Also strip partial trailing segment overlap (e.g. base ends with /api/v1 and path starts with /v1/...)
+      const baseSegments = basePath.split('/').filter(Boolean);
+      const pathSegments = cleanPath.split('/').filter(Boolean);
+      for (let overlap = Math.min(baseSegments.length, pathSegments.length); overlap >= 1; overlap--) {
+        const baseTail = baseSegments.slice(-overlap).join('/').toLowerCase();
+        const pathHead = pathSegments.slice(0, overlap).join('/').toLowerCase();
+        if (baseTail === pathHead) {
+          const rest = pathSegments.slice(overlap).join('/');
+          cleanPath = rest ? `/${rest}` : '';
+          break;
+        }
+      }
+    }
+  }
+
+  const combinedPath = `${basePath}${cleanPath}`.replace(/\/{2,}/g, '/');
+  return `${parsedBase.origin}${combinedPath}`;
+}
+
+export function extractBalanceNumber(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const candidates = [
+    payload.balance,
+    payload.wallet_balance,
+    payload.walletBalance,
+    payload.available_balance,
+    payload.credit,
+    payload.amount,
+    payload.data?.balance,
+    payload.data?.wallet_balance,
+    payload.data?.walletBalance,
+    payload.data?.available_balance,
+    payload.data?.credit,
+    payload.user?.balance,
+    payload.user?.wallet_balance,
+    payload.wallet?.balance,
+  ];
+  for (const val of candidates) {
+    if (val !== undefined && val !== null && val !== '' && Number.isFinite(Number(val))) {
+      return Number(val);
+    }
+  }
+  return null;
+}
+
+export function classifyVendorResponse(httpStatus, ok, responseText) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(responseText);
+  } catch {
+    parsed = null;
+  }
+
+  // 1. Clear rejection from HTTP 4xx or explicit error JSON
+  if (httpStatus >= 400 && httpStatus < 500) {
+    return { status: 'Failed', shouldRefund: true, reason: `Vendor rejected order (HTTP ${httpStatus})` };
+  }
+  if (parsed && typeof parsed === 'object') {
+    const statusStr = String(parsed.status ?? parsed.state ?? '').trim().toLowerCase();
+    const msgStr = String(parsed.message ?? parsed.error ?? '').trim().toLowerCase();
+    if (
+      parsed.success === false ||
+      parsed.ok === false ||
+      parsed.error === true ||
+      (typeof parsed.error === 'string' && parsed.error.trim().length > 0) ||
+      ['failed', 'fail', 'rejected', 'error', 'cancelled', 'canceled', 'invalid', 'declined', 'insufficient_balance'].includes(statusStr)
+    ) {
+      return { status: 'Failed', shouldRefund: true, reason: parsed.message || parsed.error || `Vendor status: ${statusStr}` };
+    }
+
+    // 2. Clear success ONLY when HTTP 2xx AND vendor clearly confirms success
+    if (
+      ok &&
+      (parsed.success === true ||
+        parsed.ok === true ||
+        ['success', 'successful', 'ok', 'delivered', 'completed'].includes(statusStr))
+    ) {
+      return { status: 'Delivered', shouldRefund: false, reason: parsed.message || 'Vendor confirmed success' };
+    }
+
+    // Explicit queued/processing/unclear status -> Pending (never Failed, never auto-resend)
+    if (ok && (statusStr || msgStr)) {
+      return { status: 'Pending', shouldRefund: false, reason: 'Vendor response did not confirm final delivery; kept Pending' };
+    }
+  }
+
+  // 3. HTTP 5xx, empty, or non-JSON/unclear responses -> Pending
+  return { status: 'Pending', shouldRefund: false, reason: `Unclear vendor response (HTTP ${httpStatus}); kept Pending` };
 }
 
 export function resolveSupplierOrderRequest(supplier, order) {
   const networkMap = JSON.parse(supplier.network_map_json || '{}');
-  const mappedNetwork = networkMap[order.network] || order.network;
+  const mappedNetwork = networkMap[order.network] || '';
 
   const applyVars = (tpl) =>
     String(tpl || '')
       .replaceAll('{{network}}', order.network)
-      .replaceAll('{{network_code}}', mappedNetwork)
+      .replaceAll('{{network_code}}', mappedNetwork || order.network)
       .replaceAll('{{volume_gb}}', String(order.volume_gb))
       .replaceAll('{{volume_mb}}', String(Number(order.volume_gb) * 1000))
       .replaceAll('{{package_label}}', order.package_label)
@@ -257,7 +399,49 @@ export function resolveSupplierOrderRequest(supplier, order) {
   const headers = buildSupplierAuthHeaders(supplier, method !== 'GET');
   const fullUrl = joinSupplierUrl(supplier.base_url, resolvedEndpoint);
 
-  return { method, fullUrl, headers, bodyStr };
+  return { method, fullUrl, headers, bodyStr, mappedNetwork };
+}
+
+async function checkSupplierWalletBalance(supplier, requiredCost, secrets) {
+  const balancePath =
+    String(supplier.balance_endpoint_path || '').trim() ||
+    (/balance|wallet/i.test(String(supplier.test_endpoint_path || '')) ? String(supplier.test_endpoint_path).trim() : '');
+
+  if (!balancePath) {
+    return { checked: false, sufficient: true };
+  }
+
+  const balanceUrl = joinSupplierUrl(supplier.base_url, balancePath);
+  const headers = buildSupplierAuthHeaders(supplier, false);
+
+  try {
+    logApiActivity('supplier', supplier.name, `GET ${balanceUrl}`, 0, true, 'Checking supplier wallet balance before dispatch');
+    const res = await fetchWithTimeout(balanceUrl, { method: 'GET', headers }, 15000);
+    const text = await res.text();
+    const cleanText = sanitizeLogText(text, secrets);
+    logApiActivity('supplier', supplier.name, `GET ${balanceUrl}`, res.status, res.ok, cleanText.slice(0, 220));
+
+    if (!res.ok) {
+      return { checked: true, sufficient: true, warning: `Balance check returned HTTP ${res.status}` };
+    }
+    const parsed = JSON.parse(text);
+    const balance = extractBalanceNumber(parsed);
+    if (balance === null) {
+      return { checked: true, sufficient: true };
+    }
+    if (balance < requiredCost) {
+      return {
+        checked: true,
+        sufficient: false,
+        balance,
+        reason: `Skipped supplier: supplier wallet balance (GHS ${balance.toFixed(2)}) is lower than order cost (GHS ${requiredCost.toFixed(2)}).`,
+      };
+    }
+    return { checked: true, sufficient: true, balance };
+  } catch (err) {
+    logApiActivity('supplier', supplier.name, `GET ${balanceUrl}`, 0, false, sanitizeLogText(err.message, secrets));
+    return { checked: true, sufficient: true, warning: err.message };
+  }
 }
 
 /**
@@ -272,33 +456,116 @@ export async function dispatchOrderToSupplier(order) {
       status: 'Pending',
       source: 'manual_queue',
       response: 'Queued for Super Admin manual fulfillment',
+      shouldRefund: false,
     };
   }
 
   const supplier = db.prepare('SELECT * FROM supplier_apis WHERE enabled = 1 ORDER BY id ASC LIMIT 1').get();
 
   if (mode === 'api' && supplier && supplier.base_url) {
-    try {
-      const { method, fullUrl, headers, bodyStr } = resolveSupplierOrderRequest(supplier, order);
-      const res = await fetch(fullUrl, {
-        method,
-        headers,
-        body: method === 'GET' ? undefined : bodyStr,
-      });
-      const text = await res.text();
-      logApiActivity('supplier', supplier.name, fullUrl, res.status, res.ok, text.slice(0, 220));
+    const secrets = [supplier.api_key, supplier.api_secret];
 
+    // 1. Idempotency check: never send the same order reference twice
+    if (order.supplier_dispatched_at || ['Delivered', 'Processing', 'Failed'].includes(order.status)) {
       return {
-        status: res.ok ? 'Processing' : 'Pending',
-        source: supplier.name,
-        response: text.slice(0, 400),
+        blocked: true,
+        status: order.status,
+        source: order.fulfillment_source || supplier.name,
+        response: `Idempotency block: order ${order.order_code} was already dispatched and cannot be re-sent.`,
+        shouldRefund: false,
       };
-    } catch (err) {
-      logApiActivity('supplier', supplier.name, supplier.base_url, 500, false, err.message);
+    }
+
+    // 2. Validate phone number & network code before calling vendor
+    const cleanPhone = String(order.beneficiary_phone || '').replace(/\D/g, '');
+    if (!/^(0\d{9}|233\d{9}|\d{9,15})$/.test(cleanPhone)) {
+      const msg = `Invalid beneficiary phone number "${order.beneficiary_phone}" — order rejected before calling vendor.`;
+      logApiActivity('supplier', supplier.name, '/validation/phone', 400, false, msg);
+      return { status: 'Failed', source: 'validation', response: msg, shouldRefund: true };
+    }
+
+    const { method, fullUrl, headers, bodyStr, mappedNetwork } = resolveSupplierOrderRequest(supplier, {
+      ...order,
+      beneficiary_phone: cleanPhone,
+    });
+
+    if (!mappedNetwork) {
+      const msg = `Missing network code mapping for "${order.network}" — configure network_map_json first.`;
+      logApiActivity('supplier', supplier.name, '/validation/network', 400, false, msg);
+      return { status: 'Failed', source: 'validation', response: msg, shouldRefund: true };
+    }
+
+    // 3. Check supplier wallet balance before sending
+    const requiredCost = Number(order.supplier_cost || order.base_price || 0);
+    const balCheck = await checkSupplierWalletBalance(supplier, requiredCost, secrets);
+    if (!balCheck.sufficient) {
+      logApiActivity('supplier', supplier.name, fullUrl, 402, false, balCheck.reason);
       return {
         status: 'Pending',
-        source: `${supplier.name} (fallback queue)`,
-        response: err.message,
+        source: `${supplier.name} (skipped: low balance)`,
+        response: balCheck.reason,
+        shouldRefund: false,
+      };
+    }
+
+    // 4. Atomic idempotency lock before network request so concurrent retries cannot double-deliver
+    const lockTime = new Date().toISOString();
+    const lockRes = db
+      .prepare(
+        "UPDATE orders SET supplier_dispatched_at = ? WHERE id = ? AND (supplier_dispatched_at IS NULL OR supplier_dispatched_at = '')"
+      )
+      .run(lockTime, order.id);
+    if (lockRes.changes === 0) {
+      return {
+        blocked: true,
+        status: order.status,
+        source: order.fulfillment_source || supplier.name,
+        response: `Idempotency block: order ${order.order_code} already locked for dispatch.`,
+        shouldRefund: false,
+      };
+    }
+
+    // 5. Log request (without API key) and send with 15s timeout
+    const safeBodyPreview = sanitizeLogText(method === 'GET' ? '' : bodyStr, secrets);
+    logApiActivity('supplier', supplier.name, `${method} ${fullUrl}`, 0, true, `Request ref=${order.order_code} payload=${safeBodyPreview.slice(0, 180)}`);
+
+    try {
+      const res = await fetchWithTimeout(
+        fullUrl,
+        {
+          method,
+          headers,
+          body: method === 'GET' ? undefined : bodyStr,
+        },
+        15000
+      );
+      const rawText = await res.text();
+      const safeText = sanitizeLogText(rawText, secrets);
+      const outcome = classifyVendorResponse(res.status, res.ok, rawText);
+
+      logApiActivity(
+        'supplier',
+        supplier.name,
+        `${method} ${fullUrl}`,
+        res.status,
+        outcome.status === 'Delivered',
+        `HTTP ${res.status} -> ${outcome.status}: ${safeText.slice(0, 200)}`
+      );
+
+      return {
+        status: outcome.status,
+        source: supplier.name,
+        response: safeText.slice(0, 400) || outcome.reason,
+        shouldRefund: outcome.shouldRefund,
+      };
+    } catch (err) {
+      const safeErr = sanitizeLogText(err.message, secrets);
+      logApiActivity('supplier', supplier.name, `${method} ${fullUrl}`, 0, false, `Timeout/network error -> Pending: ${safeErr}`);
+      return {
+        status: 'Pending',
+        source: supplier.name,
+        response: `Pending (${safeErr}). Never auto-resent; verify with vendor before manual action.`,
+        shouldRefund: false,
       };
     }
   }
@@ -309,5 +576,6 @@ export async function dispatchOrderToSupplier(order) {
     status: 'Delivered',
     source: 'sandbox_auto',
     response: `Delivered ${order.package_label} (${order.network}) to ${order.beneficiary_phone} [Ref: ${generateCode('TX-', 6)}]`,
+    shouldRefund: false,
   };
 }
