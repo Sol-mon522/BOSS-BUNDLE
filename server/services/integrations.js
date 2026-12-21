@@ -12,7 +12,9 @@ export function getGateway(provider) {
 }
 
 export function getEnabledGatewaysPublic() {
-  const rows = db.prepare('SELECT provider, display_name, enabled, mode, config_json FROM payment_gateways WHERE enabled = 1').all();
+  const rows = db
+    .prepare("SELECT provider, display_name, enabled, mode, config_json FROM payment_gateways WHERE enabled = 1 AND provider != 'manual_momo'")
+    .all();
   return rows.map((r) => {
     const cfg = JSON.parse(r.config_json || '{}');
     return {
@@ -20,21 +22,26 @@ export function getEnabledGatewaysPublic() {
       display_name: r.display_name,
       mode: r.mode,
       publicKey: cfg.publicKey || '',
-      hasLiveKeys: Boolean(cfg.secretKey || cfg.apiKey || cfg.clientId),
-      manualDetails: r.provider === 'manual_momo' ? {
-        network: cfg.network || 'MTN MoMo',
-        number: cfg.number || '',
-        accountName: cfg.accountName || '',
-        instructions: cfg.instructions || '',
-      } : null,
+      hasLiveKeys: Boolean(cfg.secretKey || cfg.apiKey || (cfg.clientId && cfg.clientSecret)),
+      supportsDirectMomo: r.provider === 'paystack' || r.provider === 'hubtel',
     };
   });
 }
 
+function mapGhanaMomoProvider(network = '') {
+  const n = String(network).toLowerCase();
+  if (n.includes('telecel') || n.includes('vodafone') || n === 'vod') return 'vod';
+  if (n.includes('at') || n.includes('airtel') || n.includes('tigo') || n === 'atl') return 'atl';
+  return 'mtn';
+}
+
 /**
- * Initialize a payment with Paystack, Flutterwave, Custom Gateway, or Sandbox fallback.
+ * Initialize a payment with Paystack (Ghana MoMo & Card), Hubtel (Ghana MoMo), Flutterwave, Custom Gateway, or Sandbox fallback.
  */
-export async function initializePayment({ provider, email, amount, reference, callbackUrl, metadata = {} }) {
+export async function initializePayment({ provider, email, amount, reference, callbackUrl, webhookUrl, metadata = {} }) {
+  if (provider === 'manual_momo') {
+    throw new Error('Manual MoMo has been retired. Use automatic Ghana Mobile Money via Paystack or Hubtel.');
+  }
   const gw = getGateway(provider);
   if (!gw || !gw.enabled) {
     throw new Error(`Payment gateway "${provider}" is not enabled.`);
@@ -42,11 +49,47 @@ export async function initializePayment({ provider, email, amount, reference, ca
 
   const cfg = gw.config;
 
-  // PAYSTACK REAL API (when live/test secret key is configured and mode !== 'sandbox' or secretKey starts with sk_)
+  // PAYSTACK REAL API (Ghana Mobile Money + Card)
   if (provider === 'paystack') {
     if (cfg.secretKey && cfg.secretKey.startsWith('sk_')) {
       try {
-        const res = await fetch('https://api.paystack.co/transaction/initialize', {
+        // Direct Mobile Money prompt on customer's phone when momoPhone is provided
+        if (metadata.directMomo && metadata.momoPhone) {
+          const cleanMomo = String(metadata.momoPhone).replace(/\D/g, '');
+          const momoProvider = mapGhanaMomoProvider(metadata.momoNetwork);
+          const chargeRes = await fetchWithTimeout('https://api.paystack.co/charge', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${cfg.secretKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              email,
+              amount: Math.round(Number(amount) * 100),
+              currency: cfg.currency || 'GHS',
+              reference,
+              mobile_money: {
+                phone: cleanMomo,
+                provider: momoProvider,
+              },
+              metadata,
+            }),
+          }, 15000);
+          const chargeData = await chargeRes.json();
+          logApiActivity('payment', 'paystack', '/charge (mobile_money)', chargeRes.status, Boolean(chargeData.status), chargeData.message || 'MoMo charge initiated');
+          if (!chargeRes.ok || !chargeData.status) {
+            throw new Error(chargeData.message || 'Paystack Mobile Money charge failed');
+          }
+          return {
+            mode: 'paystack_momo_prompt',
+            reference: chargeData.data?.reference || reference,
+            displayText: chargeData.data?.display_text || 'Approve the Mobile Money prompt on your phone. Order fulfills automatically on confirmation.',
+            status: chargeData.data?.status || 'send_otp',
+            awaitingWebhook: true,
+          };
+        }
+
+        const res = await fetchWithTimeout('https://api.paystack.co/transaction/initialize', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${cfg.secretKey}`,
@@ -56,11 +99,12 @@ export async function initializePayment({ provider, email, amount, reference, ca
             email,
             amount: Math.round(Number(amount) * 100), // pesewas
             currency: cfg.currency || 'GHS',
+            channels: ['mobile_money', 'card'],
             reference,
             callback_url: callbackUrl,
             metadata,
           }),
-        });
+        }, 15000);
         const data = await res.json();
         logApiActivity('payment', 'paystack', '/transaction/initialize', res.status, Boolean(data.status), data.message || 'Initialized');
         if (!res.ok || !data.status) {
@@ -74,7 +118,7 @@ export async function initializePayment({ provider, email, amount, reference, ca
           publicKey: cfg.publicKey || '',
         };
       } catch (err) {
-        logApiActivity('payment', 'paystack', '/transaction/initialize', 500, false, err.message);
+        logApiActivity('payment', 'paystack', '/transaction/initialize', 500, false, sanitizeLogText(err.message, [cfg.secretKey]));
         throw err;
       }
     }
@@ -89,9 +133,45 @@ export async function initializePayment({ provider, email, amount, reference, ca
     };
   }
 
+  // HUBTEL ONLINE CHECKOUT (Ghana Mobile Money)
+  if (provider === 'hubtel') {
+    if (cfg.clientId && cfg.clientSecret && cfg.merchantAccountNumber) {
+      const auth = Buffer.from(`${cfg.clientId}:${cfg.clientSecret}`).toString('base64');
+      const res = await fetchWithTimeout('https://payproxyapi.hubtel.com/items/initiate', {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${auth}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          totalAmount: Number(Number(amount).toFixed(2)),
+          description: metadata.description || `BOSS_BUNDLE Payment (${reference})`,
+          callbackUrl: webhookUrl || callbackUrl,
+          returnUrl: callbackUrl,
+          cancellationUrl: callbackUrl,
+          merchantAccountNumber: cfg.merchantAccountNumber,
+          clientReference: reference,
+        }),
+      }, 15000);
+      const data = await res.json().catch(() => ({}));
+      logApiActivity('payment', 'hubtel', '/items/initiate', res.status, Boolean(res.ok && data.responseCode === '0000'), data.message || `HTTP ${res.status}`);
+      if (!res.ok || (data.responseCode && data.responseCode !== '0000')) {
+        throw new Error(data.message || 'Hubtel Mobile Money initialization failed');
+      }
+      return {
+        mode: 'hubtel_live',
+        authorizationUrl: data.data?.checkoutUrl || data.data?.checkoutDirectUrl || '',
+        reference,
+      };
+    }
+
+    logApiActivity('payment', 'hubtel', '/sandbox/initialize', 200, true, `Hubtel sandbox checkout ready for ${reference}`);
+    return { mode: 'sandbox', reference, sandboxPrompt: true };
+  }
+
   if (provider === 'flutterwave') {
     if (cfg.secretKey && cfg.secretKey.startsWith('FLWSECK')) {
-      const res = await fetch('https://api.flutterwave.com/v3/payments', {
+      const res = await fetchWithTimeout('https://api.flutterwave.com/v3/payments', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${cfg.secretKey}`,
@@ -101,11 +181,12 @@ export async function initializePayment({ provider, email, amount, reference, ca
           tx_ref: reference,
           amount: Number(amount),
           currency: cfg.currency || 'GHS',
+          payment_options: 'mobilemoneyghana,card',
           redirect_url: callbackUrl,
           customer: { email },
           meta: metadata,
         }),
-      });
+      }, 15000);
       const data = await res.json();
       logApiActivity('payment', 'flutterwave', '/v3/payments', res.status, data.status === 'success', data.message || 'Initialized');
       if (data.status !== 'success') {
@@ -127,11 +208,11 @@ export async function initializePayment({ provider, email, amount, reference, ca
       if (cfg.apiKey) {
         headers[cfg.authHeader || 'Authorization'] = cfg.authHeader === 'Authorization' ? `Bearer ${cfg.apiKey}` : cfg.apiKey;
       }
-      const res = await fetch(cfg.initUrl, {
+      const res = await fetchWithTimeout(cfg.initUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify({ email, amount, reference, callbackUrl, metadata }),
-      });
+      }, 15000);
       const data = await res.json().catch(() => ({}));
       logApiActivity('payment', 'custom_payment', cfg.initUrl, res.status, res.ok, data.message || `HTTP ${res.status}`);
       if (!res.ok) throw new Error(data.message || 'Custom payment gateway failed');
@@ -145,19 +226,11 @@ export async function initializePayment({ provider, email, amount, reference, ca
     return { mode: 'sandbox', reference, sandboxPrompt: true };
   }
 
-  if (provider === 'manual_momo') {
-    return {
-      mode: 'manual_momo',
-      reference,
-      manualDetails: cfg,
-    };
-  }
-
   return { mode: 'sandbox', reference, sandboxPrompt: true };
 }
 
 /**
- * Verify payment with Paystack / Flutterwave / Sandbox.
+ * Verify payment with Paystack / Hubtel / Flutterwave / Sandbox.
  */
 export async function verifyExternalPayment(provider, reference) {
   const gw = getGateway(provider);
@@ -165,9 +238,9 @@ export async function verifyExternalPayment(provider, reference) {
   const cfg = gw.config;
 
   if (provider === 'paystack' && cfg.secretKey && cfg.secretKey.startsWith('sk_')) {
-    const res = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
+    const res = await fetchWithTimeout(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
       headers: { Authorization: `Bearer ${cfg.secretKey}` },
-    });
+    }, 15000);
     const data = await res.json();
     logApiActivity('payment', 'paystack', `/transaction/verify/${reference}`, res.status, Boolean(data.status && data.data?.status === 'success'), data.message || 'Verified');
     if (!data.status || data.data?.status !== 'success') {
@@ -177,14 +250,35 @@ export async function verifyExternalPayment(provider, reference) {
       verified: true,
       amount: Number(data.data.amount) / 100,
       reference: data.data.reference,
-      channel: data.data.channel || 'paystack',
+      channel: data.data.channel || 'mobile_money',
+    };
+  }
+
+  if (provider === 'hubtel' && cfg.clientId && cfg.clientSecret && cfg.merchantAccountNumber) {
+    const auth = Buffer.from(`${cfg.clientId}:${cfg.clientSecret}`).toString('base64');
+    const url = `https://api-txnstatus.hubtel.com/transactions/${encodeURIComponent(cfg.merchantAccountNumber)}/status?clientReference=${encodeURIComponent(reference)}`;
+    const res = await fetchWithTimeout(url, {
+      headers: { Authorization: `Basic ${auth}` },
+    }, 15000);
+    const data = await res.json().catch(() => ({}));
+    const statusStr = String(data.data?.status || '').toLowerCase();
+    const ok = res.ok && (data.responseCode === '0000' || statusStr === 'paid' || statusStr === 'success');
+    logApiActivity('payment', 'hubtel', '/transactions/status', res.status, ok, data.message || statusStr || 'Checked');
+    if (!ok) {
+      throw new Error(data.message || 'Payment not verified on Hubtel');
+    }
+    return {
+      verified: true,
+      amount: Number(data.data?.amount || 0),
+      reference,
+      channel: 'hubtel_momo',
     };
   }
 
   if (provider === 'flutterwave' && cfg.secretKey && cfg.secretKey.startsWith('FLWSECK')) {
-    const res = await fetch(`https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(reference)}`, {
+    const res = await fetchWithTimeout(`https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(reference)}`, {
       headers: { Authorization: `Bearer ${cfg.secretKey}` },
-    });
+    }, 15000);
     const data = await res.json();
     logApiActivity('payment', 'flutterwave', '/transactions/verify_by_reference', res.status, data.status === 'success', data.message || 'Verified');
     if (data.status !== 'success' || data.data?.status !== 'successful') {
@@ -447,11 +541,12 @@ async function checkSupplierWalletBalance(supplier, requiredCost, secrets) {
 /**
  * Dispatch an order to the active Data Bundle Supplier API (or sandbox/manual queue).
  */
-export async function dispatchOrderToSupplier(order) {
+export async function dispatchOrderToSupplier(order, options = {}) {
   const settings = getSettingsMap();
-  const mode = settings.fulfillment_mode || 'sandbox';
+  const mode = settings.fulfillment_mode || 'auto';
+  const { fromVerifiedWebhook = false } = options;
 
-  if (mode === 'manual') {
+  if (mode === 'manual' && !fromVerifiedWebhook) {
     return {
       status: 'Pending',
       source: 'manual_queue',
@@ -461,8 +556,13 @@ export async function dispatchOrderToSupplier(order) {
   }
 
   const supplier = db.prepare('SELECT * FROM supplier_apis WHERE enabled = 1 ORDER BY id ASC LIMIT 1').get();
+  const shouldUseSupplierApi = Boolean(
+    supplier &&
+      supplier.base_url &&
+      (mode === 'api' || mode === 'auto' || fromVerifiedWebhook)
+  );
 
-  if (mode === 'api' && supplier && supplier.base_url) {
+  if (shouldUseSupplierApi) {
     const secrets = [supplier.api_key, supplier.api_secret];
 
     // 1. Idempotency check: never send the same order reference twice
