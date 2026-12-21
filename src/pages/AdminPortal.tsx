@@ -62,6 +62,14 @@ export const AdminPortal: React.FC<{
   const [walletAction, setWalletAction] = useState<'credit' | 'debit'>('credit');
   const [walletNote, setWalletNote] = useState('Super Admin adjustment');
 
+  // Test Order Endpoint modal state
+  const [orderTestTarget, setOrderTestTarget] = useState<any>(null);
+  const [orderTestNetwork, setOrderTestNetwork] = useState('MTN');
+  const [orderTestVolume, setOrderTestVolume] = useState('1');
+  const [orderTestPhone, setOrderTestPhone] = useState('0590000000');
+  const [orderTestLoading, setOrderTestLoading] = useState(false);
+  const [orderTestResult, setOrderTestResult] = useState<any>(null);
+
   const [showNewSupplier, setShowNewSupplier] = useState(false);
   const [newSupplier, setNewSupplier] = useState({
     name: '',
@@ -331,6 +339,57 @@ export const AdminPortal: React.FC<{
       loadAll();
     } catch (err: any) {
       notify(err.message, true);
+    }
+  }
+
+  async function runOrderEndpointTest(e: React.FormEvent) {
+    e.preventDefault();
+    if (!orderTestTarget) return;
+    setOrderTestLoading(true);
+    setOrderTestResult(null);
+    try {
+      // Persist current card edits first, then hit actual order endpoint
+      await api(`/api/admin/integrations/supplier/${orderTestTarget.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: orderTestTarget.name,
+          enabled: orderTestTarget.enabled,
+          baseUrl: orderTestTarget.base_url,
+          authType: orderTestTarget.auth_type,
+          authHeaderName: orderTestTarget.auth_header_name,
+          apiKey: orderTestTarget.api_key,
+          apiSecret: orderTestTarget.api_secret,
+          endpointPath: orderTestTarget.endpoint_path,
+          testEndpointPath: orderTestTarget.test_endpoint_path || '',
+          httpMethod: orderTestTarget.http_method,
+          payloadTemplate: orderTestTarget.payload_template,
+          networkMap: orderTestTarget.network_map,
+        }),
+      });
+      const res = await api<any>(`/api/admin/integrations/supplier/${orderTestTarget.id}/test-order`, {
+        method: 'POST',
+        body: JSON.stringify({
+          baseUrl: orderTestTarget.base_url,
+          authType: orderTestTarget.auth_type,
+          authHeaderName: orderTestTarget.auth_header_name,
+          apiKey: orderTestTarget.api_key,
+          apiSecret: orderTestTarget.api_secret,
+          endpointPath: orderTestTarget.endpoint_path,
+          httpMethod: orderTestTarget.http_method,
+          payloadTemplate: orderTestTarget.payload_template,
+          networkMap: orderTestTarget.network_map,
+          network: orderTestNetwork,
+          volumeGb: Number(orderTestVolume),
+          beneficiaryPhone: orderTestPhone,
+        }),
+      });
+      setOrderTestResult(res);
+      notify(res.message, !res.ok);
+      loadAll();
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setOrderTestLoading(false);
     }
   }
 
@@ -1370,7 +1429,16 @@ export const AdminPortal: React.FC<{
                       <Save className="w-3.5 h-3.5" /> Save Supplier API
                     </button>
                     <button onClick={() => testSupplier(sup)} className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold flex items-center gap-1 cursor-pointer">
-                      <Play className="w-3.5 h-3.5" /> Save & Test Endpoint
+                      <Play className="w-3.5 h-3.5" /> Test GET Endpoint
+                    </button>
+                    <button
+                      onClick={() => {
+                        setOrderTestTarget(sup);
+                        setOrderTestResult(null);
+                      }}
+                      className="px-4 py-2 rounded-xl bg-purple-600 text-white font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <ShoppingCart className="w-3.5 h-3.5" /> Test Order Endpoint ({sup.http_method || 'POST'})
                     </button>
                     {integrations.suppliers.length > 1 && (
                       <button onClick={() => deleteSupplier(sup.id)} className="px-4 py-2 rounded-xl bg-red-50 text-red-600 border border-red-200 font-bold cursor-pointer">
@@ -1427,6 +1495,74 @@ export const AdminPortal: React.FC<{
             <div className="flex gap-2">
               <button type="button" onClick={() => setWalletTarget(null)} className="flex-1 py-2 rounded-xl border border-slate-200 text-xs font-bold cursor-pointer">Cancel</button>
               <button type="submit" className="flex-1 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer">Apply</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {orderTestTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <form onSubmit={runOrderEndpointTest} className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl text-xs">
+            <div className="flex items-center justify-between">
+              <h3 className="font-extrabold text-base text-slate-900">
+                Test Order Endpoint — {orderTestTarget.name}
+              </h3>
+              <button type="button" onClick={() => setOrderTestTarget(null)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">
+                ✕
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
+              This sends a real <b>{orderTestTarget.http_method || 'POST'}</b> request to{' '}
+              <code className="font-mono font-bold">{orderTestTarget.base_url}{orderTestTarget.endpoint_path}</code>.
+              Use your vendor's sandbox/test API key if you do not want to place a live order.
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Network</label>
+                <select value={orderTestNetwork} onChange={(e) => setOrderTestNetwork(e.target.value)} className="w-full px-2.5 py-2 rounded-xl border border-slate-200">
+                  <option value="MTN">MTN</option>
+                  <option value="TELECEL">TELECEL</option>
+                  <option value="AT - iShare">AT - iShare</option>
+                  <option value="AT - BigTime">AT - BigTime</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Volume (GB)</label>
+                <input type="number" min="1" required value={orderTestVolume} onChange={(e) => setOrderTestVolume(e.target.value)} className="w-full px-2.5 py-2 rounded-xl border border-slate-200" />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Phone</label>
+                <input type="tel" required value={orderTestPhone} onChange={(e) => setOrderTestPhone(e.target.value)} className="w-full px-2.5 py-2 rounded-xl border border-slate-200" />
+              </div>
+            </div>
+
+            {orderTestResult && (
+              <div className={`p-3.5 rounded-xl border space-y-2 ${orderTestResult.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-red-50 border-red-200 text-red-900'}`}>
+                <div className="font-bold">
+                  HTTP {orderTestResult.status} — {orderTestResult.message}
+                </div>
+                {orderTestResult.sentBody && (
+                  <div>
+                    <div className="font-semibold opacity-75">Sent JSON Body:</div>
+                    <pre className="p-2 rounded-lg bg-white/80 font-mono text-[11px] overflow-x-auto">{orderTestResult.sentBody}</pre>
+                  </div>
+                )}
+                <div>
+                  <div className="font-semibold opacity-75">Vendor Response:</div>
+                  <pre className="p-2 rounded-lg bg-white/80 font-mono text-[11px] overflow-x-auto max-h-40">{orderTestResult.responseBody || '(empty response)'}</pre>
+                </div>
+              </div>
+            )}
+
+            <div className="flex gap-2 pt-1">
+              <button type="button" onClick={() => setOrderTestTarget(null)} className="flex-1 py-2.5 rounded-xl border border-slate-200 font-bold cursor-pointer">
+                Close
+              </button>
+              <button type="submit" disabled={orderTestLoading} className="flex-1 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold cursor-pointer disabled:opacity-60">
+                {orderTestLoading ? 'Sending Order Test...' : `Send ${orderTestTarget.http_method || 'POST'} Test`}
+              </button>
             </div>
           </form>
         </div>
