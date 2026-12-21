@@ -99,6 +99,8 @@ export function initDatabase() {
       status TEXT NOT NULL DEFAULT 'Pending',
       fulfillment_source TEXT DEFAULT 'sandbox',
       fulfillment_response TEXT DEFAULT '',
+      supplier_dispatched_at TEXT DEFAULT '',
+      refunded INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -197,6 +199,7 @@ export function initDatabase() {
       api_secret TEXT DEFAULT '',
       endpoint_path TEXT DEFAULT '/orders',
       test_endpoint_path TEXT DEFAULT '',
+      balance_endpoint_path TEXT DEFAULT '',
       http_method TEXT DEFAULT 'POST',
       payload_template TEXT DEFAULT '{"network":"{{network_code}}","volume":"{{volume_gb}}","phone":"{{phone}}","reference":"{{reference}}"}',
       network_map_json TEXT DEFAULT '{"AT - iShare":"ishare","TELECEL":"telecel","MTN":"mtn","AT - BigTime":"bigtime"}',
@@ -247,6 +250,12 @@ export function initDatabase() {
   if (!ordCols.includes('platform_profit')) {
     db.exec('ALTER TABLE orders ADD COLUMN platform_profit REAL NOT NULL DEFAULT 0;');
   }
+  if (!ordCols.includes('supplier_dispatched_at')) {
+    db.exec("ALTER TABLE orders ADD COLUMN supplier_dispatched_at TEXT DEFAULT '';");
+  }
+  if (!ordCols.includes('refunded')) {
+    db.exec('ALTER TABLE orders ADD COLUMN refunded INTEGER NOT NULL DEFAULT 0;');
+  }
   const storeCols = db.prepare("PRAGMA table_info(stores)").all().map((c) => c.name);
   if (!storeCols.includes('custom_domain')) db.exec("ALTER TABLE stores ADD COLUMN custom_domain TEXT DEFAULT '';");
   if (!storeCols.includes('whatsapp_community_link')) db.exec("ALTER TABLE stores ADD COLUMN whatsapp_community_link TEXT DEFAULT '';");
@@ -258,6 +267,7 @@ export function initDatabase() {
 
   const supCols = db.prepare("PRAGMA table_info(supplier_apis)").all().map((c) => c.name);
   if (!supCols.includes('test_endpoint_path')) db.exec("ALTER TABLE supplier_apis ADD COLUMN test_endpoint_path TEXT DEFAULT '';");
+  if (!supCols.includes('balance_endpoint_path')) db.exec("ALTER TABLE supplier_apis ADD COLUMN balance_endpoint_path TEXT DEFAULT '';");
 
   seedInitialData();
 }

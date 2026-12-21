@@ -36,6 +36,37 @@ export function recordTransaction({
 }
 
 /**
+ * Idempotently refund a failed order to the buyer's wallet (only once per order).
+ */
+export function refundOrderWalletIfNeeded(orderId, sourceLabel = 'AUTO REFUND', reason = '') {
+  const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+  if (!order || !order.user_id || order.refunded) return false;
+  if (order.payment_method !== 'wallet') return false;
+
+  const lock = db.prepare('UPDATE orders SET refunded = 1 WHERE id = ? AND refunded = 0').run(order.id);
+  if (lock.changes === 0) return false;
+
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(order.user_id);
+  if (!user) return false;
+
+  const before = Number(user.wallet_balance);
+  const after = Number((before + Number(order.sale_price)).toFixed(2));
+  db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, user.id);
+
+  recordTransaction({
+    userId: user.id,
+    type: 'REFUND',
+    source: sourceLabel,
+    amount: Number(order.sale_price),
+    balanceBefore: before,
+    balanceAfter: after,
+    orderCode: order.order_code,
+    description: reason || `Refund for failed order ${order.order_code}`,
+  });
+  return true;
+}
+
+/**
  * Create a bundle order and dispatch it to Supplier API / Sandbox / Manual queue.
  */
 export async function createAndDispatchOrder({
@@ -61,8 +92,8 @@ export async function createAndDispatchOrder({
       order_code, user_id, buyer_email, store_id, agent_id, package_id,
       network, package_label, volume_gb, beneficiary_phone,
       supplier_cost, base_price, sale_price, agent_profit, platform_profit, payment_method, payment_reference,
-      status, fulfillment_source, fulfillment_response, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'pending', '', ?, ?)`
+      status, fulfillment_source, fulfillment_response, supplier_dispatched_at, refunded, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'pending', '', '', 0, ?, ?)`
   ).run(
     orderCode,
     userId,
@@ -97,6 +128,10 @@ export async function createAndDispatchOrder({
     new Date().toISOString(),
     created.id
   );
+
+  if (dispatchResult.status === 'Failed' && dispatchResult.shouldRefund) {
+    refundOrderWalletIfNeeded(created.id, 'AUTO REFUND', `Auto-refund (${orderCode}): ${dispatchResult.response}`);
+  }
 
   return db.prepare('SELECT * FROM orders WHERE id = ?').get(created.id);
 }

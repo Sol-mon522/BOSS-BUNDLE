@@ -16,8 +16,10 @@ import {
   buildSupplierAuthHeaders,
   joinSupplierUrl,
   resolveSupplierOrderRequest,
+  fetchWithTimeout,
+  sanitizeLogText,
 } from './services/integrations.js';
-import { recordTransaction, createAndDispatchOrder, settlePaymentIntent } from './settlement.js';
+import { recordTransaction, createAndDispatchOrder, settlePaymentIntent, refundOrderWalletIfNeeded } from './settlement.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 initDatabase();
@@ -406,6 +408,10 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
         const after = Number((before - item.salePrice).toFixed(2));
         runningBalance = after;
 
+        // Debit wallet & record purchase before dispatching so auto-refunds on vendor rejection stay consistent
+        db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, currentUser.id);
+        const orderCodePreview = 'pending';
+
         const order = await createAndDispatchOrder({
           userId: currentUser.id,
           buyerEmail: currentUser.email,
@@ -429,9 +435,11 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
           orderCode: order.order_code,
           description: `${item.pkg.network} ${item.pkg.label} to ${item.beneficiaryPhone}`,
         });
+
+        // Re-sync runningBalance in case an auto-refund just credited the wallet
+        runningBalance = Number(db.prepare('SELECT wallet_balance FROM users WHERE id = ?').get(currentUser.id).wallet_balance);
       }
 
-      db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(runningBalance, currentUser.id);
       return res.json({ paid: true, orders: createdOrders, walletBalance: runningBalance });
     }
 
@@ -1433,7 +1441,8 @@ app.post('/api/public/store/:identifier/checkout', async (req, res) => {
         description: `${store.store_name}: ${storePkg.network} ${storePkg.label} to ${phone}`,
       });
 
-      return res.json({ paid: true, order, walletBalance: after });
+      const finalBalance = Number(db.prepare('SELECT wallet_balance FROM users WHERE id = ?').get(authUser.id).wallet_balance);
+      return res.json({ paid: true, order, walletBalance: finalBalance });
     }
 
     const reference = `BB-STR-${generateCode('', 10)}`;
@@ -1729,23 +1738,8 @@ app.patch('/api/admin/orders/:id', requireRole('super_admin'), (req, res) => {
   }
 
   // Refund wallet once if transitioning to Failed
-  if (status === 'Failed' && order.status !== 'Failed' && refundWallet && order.payment_method === 'wallet' && order.user_id) {
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(order.user_id);
-    if (user) {
-      const before = Number(user.wallet_balance);
-      const after = Number((before + Number(order.sale_price)).toFixed(2));
-      db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, user.id);
-      recordTransaction({
-        userId: user.id,
-        type: 'REFUND',
-        source: 'SUPER ADMIN',
-        amount: Number(order.sale_price),
-        balanceBefore: before,
-        balanceAfter: after,
-        orderCode: order.order_code,
-        description: `Refund for failed order ${order.order_code}`,
-      });
-    }
+  if (status === 'Failed' && order.status !== 'Failed' && refundWallet) {
+    refundOrderWalletIfNeeded(order.id, 'SUPER ADMIN', `Refund for failed order ${order.order_code}`);
   }
 
   db.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?').run(status, new Date().toISOString(), order.id);
@@ -1755,7 +1749,18 @@ app.patch('/api/admin/orders/:id', requireRole('super_admin'), (req, res) => {
 app.post('/api/admin/orders/:id/dispatch', requireRole('super_admin'), async (req, res) => {
   const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found' });
+
+  if (order.supplier_dispatched_at || ['Delivered', 'Processing', 'Failed'].includes(order.status)) {
+    return res.status(409).json({
+      error: `Order ${order.order_code} was already dispatched/finalized (${order.status}) and cannot be re-sent.`,
+    });
+  }
+
   const result = await dispatchOrderToSupplier(order);
+  if (result.blocked) {
+    return res.status(409).json({ error: result.response });
+  }
+
   db.prepare('UPDATE orders SET status = ?, fulfillment_source = ?, fulfillment_response = ?, updated_at = ? WHERE id = ?').run(
     result.status,
     result.source,
@@ -1763,6 +1768,11 @@ app.post('/api/admin/orders/:id/dispatch', requireRole('super_admin'), async (re
     new Date().toISOString(),
     order.id
   );
+
+  if (result.status === 'Failed' && result.shouldRefund) {
+    refundOrderWalletIfNeeded(order.id, 'AUTO REFUND', `Auto-refund (${order.order_code}): ${result.response}`);
+  }
+
   res.json({ ok: true, result });
 });
 
@@ -1952,6 +1962,7 @@ app.post('/api/admin/integrations/supplier', requireRole('super_admin'), (req, r
     apiSecret = '',
     endpointPath = '/orders',
     testEndpointPath = '',
+    balanceEndpointPath = '',
     httpMethod = 'POST',
     payloadTemplate = '{"network":"{{network_code}}","volume":"{{volume_gb}}","phone":"{{phone}}","reference":"{{reference}}"}',
     networkMap = { 'AT - iShare': 'ishare', TELECEL: 'telecel', MTN: 'mtn', 'AT - BigTime': 'bigtime' },
@@ -1960,8 +1971,8 @@ app.post('/api/admin/integrations/supplier', requireRole('super_admin'), (req, r
   if (!name) return res.status(400).json({ error: 'Supplier API name is required.' });
 
   const info = db.prepare(
-    `INSERT INTO supplier_apis (name, enabled, base_url, auth_type, auth_header_name, api_key, api_secret, endpoint_path, test_endpoint_path, http_method, payload_template, network_map_json, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO supplier_apis (name, enabled, base_url, auth_type, auth_header_name, api_key, api_secret, endpoint_path, test_endpoint_path, balance_endpoint_path, http_method, payload_template, network_map_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     name,
     enabled ? 1 : 0,
@@ -1972,6 +1983,7 @@ app.post('/api/admin/integrations/supplier', requireRole('super_admin'), (req, r
     apiSecret,
     endpointPath,
     testEndpointPath,
+    balanceEndpointPath,
     httpMethod,
     payloadTemplate,
     JSON.stringify(networkMap),
@@ -1989,7 +2001,7 @@ app.put('/api/admin/integrations/supplier/:id', requireRole('super_admin'), (req
   db.prepare(
     `UPDATE supplier_apis SET
       name = ?, enabled = ?, base_url = ?, auth_type = ?, auth_header_name = ?,
-      api_key = ?, api_secret = ?, endpoint_path = ?, test_endpoint_path = ?, http_method = ?,
+      api_key = ?, api_secret = ?, endpoint_path = ?, test_endpoint_path = ?, balance_endpoint_path = ?, http_method = ?,
       payload_template = ?, network_map_json = ?, updated_at = ?
      WHERE id = ?`
   ).run(
@@ -2002,6 +2014,7 @@ app.put('/api/admin/integrations/supplier/:id', requireRole('super_admin'), (req
     b.apiSecret ?? existing.api_secret,
     b.endpointPath ?? existing.endpoint_path,
     b.testEndpointPath !== undefined ? String(b.testEndpointPath).trim() : existing.test_endpoint_path,
+    b.balanceEndpointPath !== undefined ? String(b.balanceEndpointPath).trim() : existing.balance_endpoint_path,
     b.httpMethod ?? existing.http_method,
     b.payloadTemplate ?? existing.payload_template,
     b.networkMap ? JSON.stringify(b.networkMap) : existing.network_map_json,
@@ -2020,7 +2033,6 @@ app.post('/api/admin/integrations/supplier/:id/test', requireRole('super_admin')
   const saved = db.prepare('SELECT * FROM supplier_apis WHERE id = ?').get(req.params.id);
   if (!saved) return res.status(404).json({ error: 'Supplier API not found' });
 
-  // Allow testing with live unsaved form values passed in req.body
   const b = req.body || {};
   const s = {
     ...saved,
@@ -2034,15 +2046,15 @@ app.post('/api/admin/integrations/supplier/:id/test', requireRole('super_admin')
   };
 
   if (!s.base_url) return res.status(400).json({ ok: false, message: 'Enter a Base URL first.' });
+  const secrets = [s.api_key, s.api_secret];
 
   try {
     const headers = buildSupplierAuthHeaders(s, false);
 
-    // Build candidate URLs to test so a bare base URL returning 404 doesn't mask a working REST API
     const candidates = s.test_endpoint_path
       ? [joinSupplierUrl(s.base_url, s.test_endpoint_path)]
       : [
-          s.base_url.trim().replace(/\/+$/, ''),
+          joinSupplierUrl(s.base_url, ''),
           joinSupplierUrl(s.base_url, '/packages'),
           joinSupplierUrl(s.base_url, '/bundles'),
           joinSupplierUrl(s.base_url, '/balance'),
@@ -2052,8 +2064,9 @@ app.post('/api/admin/integrations/supplier/:id/test', requireRole('super_admin')
 
     let bestResult = null;
     for (const url of candidates) {
-      const r = await fetch(url, { method: 'GET', headers });
-      const bodySnippet = (await r.text()).slice(0, 180).replace(/\s+/g, ' ').trim();
+      const r = await fetchWithTimeout(url, { method: 'GET', headers }, 15000);
+      const rawBody = await r.text();
+      const bodySnippet = sanitizeLogText(rawBody, secrets).slice(0, 180).replace(/\s+/g, ' ').trim();
       bestResult = { url, status: r.status, ok: r.ok, bodySnippet };
       if (r.ok || r.status === 401 || r.status === 403) {
         break;
@@ -2077,17 +2090,18 @@ app.post('/api/admin/integrations/supplier/:id/test', requireRole('super_admin')
       new Date().toISOString(),
       saved.id
     );
-    logApiActivity('supplier', s.name, bestResult.url, bestResult.status, bestResult.ok, statusText);
-    res.json({ ok: bestResult.ok, status: bestResult.status, message: statusText, preview: bestResult.bodySnippet });
+    logApiActivity('supplier', s.name, `GET ${bestResult.url}`, bestResult.status, bestResult.ok, statusText);
+    res.json({ ok: bestResult.ok, status: bestResult.status, url: bestResult.url, message: statusText, preview: bestResult.bodySnippet });
   } catch (err) {
-    const msg = `Connection failed: ${err.message}`;
+    const safeErr = sanitizeLogText(err.message, secrets);
+    const msg = `GET test failed (${s.base_url}): ${safeErr}`;
     db.prepare('UPDATE supplier_apis SET last_test_status = ?, last_test_at = ? WHERE id = ?').run(
       msg,
       new Date().toISOString(),
       saved.id
     );
-    logApiActivity('supplier', s.name, s.base_url, 0, false, msg);
-    res.json({ ok: false, message: msg });
+    logApiActivity('supplier', s.name, `GET ${s.base_url}`, 0, false, msg);
+    res.json({ ok: false, url: s.base_url, message: msg });
   }
 });
 
@@ -2110,25 +2124,42 @@ app.post('/api/admin/integrations/supplier/:id/test-order', requireRole('super_a
   };
 
   if (!s.base_url) return res.status(400).json({ ok: false, message: 'Enter a Base URL first.' });
+  const secrets = [s.api_key, s.api_secret];
 
   const volumeGb = Number(b.volumeGb || 1);
+  const cleanPhone = String(b.beneficiaryPhone || '0590000000').replace(/\D/g, '');
+  if (!/^(0\d{9}|233\d{9}|\d{9,15})$/.test(cleanPhone)) {
+    return res.status(400).json({ ok: false, message: `Invalid test phone number: ${b.beneficiaryPhone}` });
+  }
+
   const sampleOrder = {
     network: b.network || 'MTN',
     volume_gb: volumeGb,
     package_label: `${volumeGb}GB`,
-    beneficiary_phone: String(b.beneficiaryPhone || '0590000000'),
+    beneficiary_phone: cleanPhone,
     order_code: `TEST-${generateCode('', 8)}`,
   };
 
-  const { method, fullUrl, headers, bodyStr } = resolveSupplierOrderRequest(s, sampleOrder);
+  const { method, fullUrl, headers, bodyStr, mappedNetwork } = resolveSupplierOrderRequest(s, sampleOrder);
+  if (!mappedNetwork) {
+    return res.status(400).json({ ok: false, url: fullUrl, message: `No network code mapped for ${sampleOrder.network}.` });
+  }
+
+  const safeSentBody = method === 'GET' ? null : sanitizeLogText(bodyStr, secrets);
+  logApiActivity('supplier', s.name, `${method} ${fullUrl}`, 0, true, `Test order ref=${sampleOrder.order_code} body=${(safeSentBody || '').slice(0, 180)}`);
 
   try {
-    const r = await fetch(fullUrl, {
-      method,
-      headers,
-      body: method === 'GET' ? undefined : bodyStr,
-    });
-    const responseBody = await r.text();
+    const r = await fetchWithTimeout(
+      fullUrl,
+      {
+        method,
+        headers,
+        body: method === 'GET' ? undefined : bodyStr,
+      },
+      15000
+    );
+    const rawResponse = await r.text();
+    const safeResponse = sanitizeLogText(rawResponse, secrets);
     const statusText = `Order Endpoint (${method} ${fullUrl}) -> HTTP ${r.status} (${r.ok ? 'Accepted' : 'Rejected'})`;
 
     db.prepare('UPDATE supplier_apis SET last_test_status = ?, last_test_at = ? WHERE id = ?').run(
@@ -2136,26 +2167,27 @@ app.post('/api/admin/integrations/supplier/:id/test-order', requireRole('super_a
       new Date().toISOString(),
       saved.id
     );
-    logApiActivity('supplier', s.name, `${method} ${fullUrl}`, r.status, r.ok, responseBody.slice(0, 220) || statusText);
+    logApiActivity('supplier', s.name, `${method} ${fullUrl}`, r.status, r.ok, safeResponse.slice(0, 220) || statusText);
 
     res.json({
       ok: r.ok,
       status: r.status,
       method,
       url: fullUrl,
-      sentBody: method === 'GET' ? null : bodyStr,
-      responseBody: responseBody.slice(0, 1000),
+      sentBody: safeSentBody,
+      responseBody: safeResponse.slice(0, 1000),
       message: statusText,
     });
   } catch (err) {
-    const msg = `Order endpoint request failed (${method} ${fullUrl}): ${err.message}`;
+    const safeErr = sanitizeLogText(err.message, secrets);
+    const msg = `Order endpoint failed (${method} ${fullUrl}): ${safeErr}`;
     db.prepare('UPDATE supplier_apis SET last_test_status = ?, last_test_at = ? WHERE id = ?').run(
       msg,
       new Date().toISOString(),
       saved.id
     );
     logApiActivity('supplier', s.name, `${method} ${fullUrl}`, 0, false, msg);
-    res.json({ ok: false, status: 0, method, url: fullUrl, sentBody: bodyStr, responseBody: '', message: msg });
+    res.json({ ok: false, status: 0, method, url: fullUrl, sentBody: safeSentBody, responseBody: '', message: msg });
   }
 });
 
@@ -2222,7 +2254,8 @@ app.post('/api/v1/orders', async (req, res) => {
     description: `API order: ${pkg.network} ${pkg.label} to ${beneficiaryPhone}`,
   });
 
-  res.status(201).json({ order, walletBalance: after });
+  const finalBal = Number(db.prepare('SELECT wallet_balance FROM users WHERE id = ?').get(user.id).wallet_balance);
+  res.status(201).json({ order, walletBalance: finalBal });
 });
 
 // Serve built frontend in production
