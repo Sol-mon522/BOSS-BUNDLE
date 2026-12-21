@@ -67,7 +67,9 @@ export const AdminPortal: React.FC<{
     name: '',
     baseUrl: '',
     endpointPath: '/orders',
+    testEndpointPath: '',
     authType: 'bearer',
+    authHeaderName: 'Authorization',
     apiKey: '',
     enabled: true,
   });
@@ -280,6 +282,7 @@ export const AdminPortal: React.FC<{
           apiKey: sup.api_key,
           apiSecret: sup.api_secret,
           endpointPath: sup.endpoint_path,
+          testEndpointPath: sup.test_endpoint_path || '',
           httpMethod: sup.http_method,
           payloadTemplate: sup.payload_template,
           networkMap: sup.network_map,
@@ -292,10 +295,49 @@ export const AdminPortal: React.FC<{
     }
   }
 
-  async function testSupplier(id: number) {
+  async function testSupplier(sup: any) {
     try {
-      const res = await api<any>(`/api/admin/integrations/supplier/${id}/test`, { method: 'POST' });
+      // Send live form values directly (and persist them first) so unsaved edits are tested accurately
+      await api(`/api/admin/integrations/supplier/${sup.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: sup.name,
+          enabled: sup.enabled,
+          baseUrl: sup.base_url,
+          authType: sup.auth_type,
+          authHeaderName: sup.auth_header_name,
+          apiKey: sup.api_key,
+          apiSecret: sup.api_secret,
+          endpointPath: sup.endpoint_path,
+          testEndpointPath: sup.test_endpoint_path || '',
+          httpMethod: sup.http_method,
+          payloadTemplate: sup.payload_template,
+          networkMap: sup.network_map,
+        }),
+      });
+      const res = await api<any>(`/api/admin/integrations/supplier/${sup.id}/test`, {
+        method: 'POST',
+        body: JSON.stringify({
+          baseUrl: sup.base_url,
+          authType: sup.auth_type,
+          authHeaderName: sup.auth_header_name,
+          apiKey: sup.api_key,
+          apiSecret: sup.api_secret,
+          endpointPath: sup.endpoint_path,
+          testEndpointPath: sup.test_endpoint_path || '',
+        }),
+      });
       notify(res.message, !res.ok);
+      loadAll();
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  }
+
+  async function deleteSupplier(id: number) {
+    try {
+      await api(`/api/admin/integrations/supplier/${id}`, { method: 'DELETE' });
+      notify('Supplier connector removed.');
       loadAll();
     } catch (err: any) {
       notify(err.message, true);
@@ -307,7 +349,7 @@ export const AdminPortal: React.FC<{
     try {
       await api('/api/admin/integrations/supplier', { method: 'POST', body: JSON.stringify(newSupplier) });
       setShowNewSupplier(false);
-      setNewSupplier({ name: '', baseUrl: '', endpointPath: '/orders', authType: 'bearer', apiKey: '', enabled: true });
+      setNewSupplier({ name: '', baseUrl: '', endpointPath: '/orders', testEndpointPath: '', authType: 'bearer', authHeaderName: 'Authorization', apiKey: '', enabled: true });
       notify('New Supplier API added!');
       loadAll();
     } catch (err: any) {
@@ -1138,25 +1180,39 @@ export const AdminPortal: React.FC<{
 
               {showNewSupplier && (
                 <form onSubmit={createSupplier} className="bg-white rounded-2xl border border-purple-200 p-5 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                  <input required value={newSupplier.name} onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })} placeholder="Provider Name" className="px-3 py-2 rounded-xl border border-slate-200" />
-                  <input required value={newSupplier.baseUrl} onChange={(e) => setNewSupplier({ ...newSupplier, baseUrl: e.target.value })} placeholder="Base URL (https://...)" className="px-3 py-2 rounded-xl border border-slate-200" />
-                  <input value={newSupplier.endpointPath} onChange={(e) => setNewSupplier({ ...newSupplier, endpointPath: e.target.value })} placeholder="Order Endpoint (/orders)" className="px-3 py-2 rounded-xl border border-slate-200" />
+                  <input required value={newSupplier.name} onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })} placeholder="Provider Name (e.g. Techlink GH)" className="px-3 py-2 rounded-xl border border-slate-200" />
+                  <input required value={newSupplier.baseUrl} onChange={(e) => setNewSupplier({ ...newSupplier, baseUrl: e.target.value })} placeholder="Base URL (https://api.example.com/api/v1)" className="px-3 py-2 rounded-xl border border-slate-200" />
+                  <input value={newSupplier.endpointPath} onChange={(e) => setNewSupplier({ ...newSupplier, endpointPath: e.target.value })} placeholder="Order Endpoint (e.g. /orders)" className="px-3 py-2 rounded-xl border border-slate-200" />
+                  <input value={newSupplier.testEndpointPath} onChange={(e) => setNewSupplier({ ...newSupplier, testEndpointPath: e.target.value })} placeholder="Test GET Path (e.g. /packages or /balance)" className="px-3 py-2 rounded-xl border border-slate-200" />
                   <select value={newSupplier.authType} onChange={(e) => setNewSupplier({ ...newSupplier, authType: e.target.value })} className="px-3 py-2 rounded-xl border border-slate-200">
-                    <option value="bearer">Bearer Token</option>
+                    <option value="bearer">Bearer Token (Authorization: Bearer)</option>
                     <option value="x-api-key">X-API-Key Header</option>
                     <option value="basic">Basic Auth</option>
+                    <option value="custom">Custom Header</option>
                   </select>
                   <input value={newSupplier.apiKey} onChange={(e) => setNewSupplier({ ...newSupplier, apiKey: e.target.value })} placeholder="API Key / Token" className="px-3 py-2 rounded-xl border border-slate-200" />
-                  <button type="submit" className="px-4 py-2 rounded-xl bg-purple-600 text-white font-bold cursor-pointer">Create Connector</button>
+                  <button type="submit" className="md:col-span-3 px-4 py-2.5 rounded-xl bg-purple-600 text-white font-bold cursor-pointer">Create Supplier Connector</button>
                 </form>
               )}
 
               {integrations.suppliers.map((sup: any, idx: number) => (
                 <div key={sup.id} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 text-xs">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <h4 className="font-extrabold text-sm">{sup.name}</h4>
-                      {sup.last_test_status && <p className="text-[11px] text-slate-500">Last test: {sup.last_test_status}</p>}
+                      <input
+                        value={sup.name}
+                        onChange={(e) => {
+                          const next = [...integrations.suppliers];
+                          next[idx] = { ...sup, name: e.target.value };
+                          setIntegrations({ ...integrations, suppliers: next });
+                        }}
+                        className="font-extrabold text-sm border-b border-transparent focus:border-blue-500 focus:outline-none"
+                      />
+                      {sup.last_test_status && (
+                        <p className={`text-[11px] mt-0.5 ${sup.last_test_status.startsWith('Connected!') ? 'text-emerald-600 font-semibold' : 'text-amber-700'}`}>
+                          Last test: {sup.last_test_status}
+                        </p>
+                      )}
                     </div>
                     <label className="flex items-center gap-2 font-bold">
                       <input
@@ -1182,11 +1238,12 @@ export const AdminPortal: React.FC<{
                           next[idx] = { ...sup, base_url: e.target.value };
                           setIntegrations({ ...integrations, suppliers: next });
                         }}
+                        placeholder="https://api.vendor.com/api/v1"
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
                       />
                     </div>
                     <div>
-                      <label className="block font-semibold text-slate-500 mb-1">Endpoint Path</label>
+                      <label className="block font-semibold text-slate-500 mb-1">Order Endpoint Path</label>
                       <input
                         value={sup.endpoint_path}
                         onChange={(e) => {
@@ -1194,11 +1251,42 @@ export const AdminPortal: React.FC<{
                           next[idx] = { ...sup, endpoint_path: e.target.value };
                           setIntegrations({ ...integrations, suppliers: next });
                         }}
+                        placeholder="/orders"
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
                       />
                     </div>
                     <div>
-                      <label className="block font-semibold text-slate-500 mb-1">API Key / Bearer Token</label>
+                      <label className="block font-semibold text-slate-500 mb-1">Test Path (GET) — avoids 404 on base URL</label>
+                      <input
+                        value={sup.test_endpoint_path || ''}
+                        onChange={(e) => {
+                          const next = [...integrations.suppliers];
+                          next[idx] = { ...sup, test_endpoint_path: e.target.value };
+                          setIntegrations({ ...integrations, suppliers: next });
+                        }}
+                        placeholder="/packages or /wallet/balance"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-500 mb-1">Auth Type</label>
+                      <select
+                        value={sup.auth_type || 'bearer'}
+                        onChange={(e) => {
+                          const next = [...integrations.suppliers];
+                          next[idx] = { ...sup, auth_type: e.target.value };
+                          setIntegrations({ ...integrations, suppliers: next });
+                        }}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                      >
+                        <option value="bearer">Bearer Token (Authorization: Bearer)</option>
+                        <option value="x-api-key">X-API-Key Header</option>
+                        <option value="basic">Basic Auth</option>
+                        <option value="custom">Custom Header</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-500 mb-1">API Key / Token</label>
                       <input
                         type="password"
                         value={sup.api_key}
@@ -1210,11 +1298,60 @@ export const AdminPortal: React.FC<{
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
                       />
                     </div>
+                    <div>
+                      <label className="block font-semibold text-slate-500 mb-1">HTTP Method</label>
+                      <select
+                        value={sup.http_method || 'POST'}
+                        onChange={(e) => {
+                          const next = [...integrations.suppliers];
+                          next[idx] = { ...sup, http_method: e.target.value };
+                          setIntegrations({ ...integrations, suppliers: next });
+                        }}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                      >
+                        <option value="POST">POST (JSON Body)</option>
+                        <option value="GET">GET (Query URL)</option>
+                      </select>
+                    </div>
                   </div>
+
+                  {sup.auth_type === 'custom' && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block font-semibold text-slate-500 mb-1">Custom Header Name</label>
+                        <input
+                          value={sup.auth_header_name || ''}
+                          onChange={(e) => {
+                            const next = [...integrations.suppliers];
+                            next[idx] = { ...sup, auth_header_name: e.target.value };
+                            setIntegrations({ ...integrations, suppliers: next });
+                          }}
+                          placeholder="e.g. X-Secret-Key"
+                          className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {sup.auth_type === 'basic' && (
+                    <div>
+                      <label className="block font-semibold text-slate-500 mb-1">API Secret (for Basic Auth)</label>
+                      <input
+                        type="password"
+                        value={sup.api_secret || ''}
+                        onChange={(e) => {
+                          const next = [...integrations.suppliers];
+                          next[idx] = { ...sup, api_secret: e.target.value };
+                          setIntegrations({ ...integrations, suppliers: next });
+                        }}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 font-mono"
+                      />
+                    </div>
+                  )}
 
                   <div>
                     <label className="block font-semibold text-slate-500 mb-1">
-                      JSON Payload Template (Placeholders: {'{{network_code}}'}, {'{{volume_gb}}'}, {'{{phone}}'}, {'{{reference}}'})
+                      JSON Payload Template (Placeholders: {'{{network_code}}'}, {'{{volume_gb}}'}, {'{{volume_mb}}'}, {'{{package_label}}'}, {'{{phone}}'}, {'{{reference}}'})
                     </label>
                     <textarea
                       rows={2}
@@ -1228,13 +1365,18 @@ export const AdminPortal: React.FC<{
                     />
                   </div>
 
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button onClick={() => saveSupplier(sup)} className="px-4 py-2 rounded-xl bg-blue-600 text-white font-bold flex items-center gap-1 cursor-pointer">
                       <Save className="w-3.5 h-3.5" /> Save Supplier API
                     </button>
-                    <button onClick={() => testSupplier(sup.id)} className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold flex items-center gap-1 cursor-pointer">
-                      <Play className="w-3.5 h-3.5" /> Test Endpoint
+                    <button onClick={() => testSupplier(sup)} className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold flex items-center gap-1 cursor-pointer">
+                      <Play className="w-3.5 h-3.5" /> Save & Test Endpoint
                     </button>
+                    {integrations.suppliers.length > 1 && (
+                      <button onClick={() => deleteSupplier(sup.id)} className="px-4 py-2 rounded-xl bg-red-50 text-red-600 border border-red-200 font-bold cursor-pointer">
+                        Delete
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
