@@ -19,7 +19,15 @@ import {
   fetchWithTimeout,
   sanitizeLogText,
 } from './services/integrations.js';
-import { recordTransaction, createAndDispatchOrder, settlePaymentIntent, refundOrderWalletIfNeeded } from './settlement.js';
+import {
+  recordTransaction,
+  createAndDispatchOrder,
+  settlePaymentIntent,
+  refundOrderWalletIfNeeded,
+  refundOrderAutomatically,
+  retryOrderDispatch,
+  processAwaitingApprovalQueue,
+} from './settlement.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 initDatabase();
@@ -325,9 +333,9 @@ app.get('/api/dashboard/summary', requireAuth, (req, res) => {
       SUM(CASE WHEN status = 'Delivered' THEN 1 ELSE 0 END) as completedCount,
       COALESCE(SUM(CASE WHEN status = 'Delivered' THEN volume_gb ELSE 0 END), 0) as completedGb,
       COALESCE(SUM(CASE WHEN status = 'Delivered' THEN sale_price ELSE 0 END), 0) as completedGhs,
-      SUM(CASE WHEN status IN ('Pending', 'Processing') THEN 1 ELSE 0 END) as pendingCount,
-      COALESCE(SUM(CASE WHEN status IN ('Pending', 'Processing') THEN volume_gb ELSE 0 END), 0) as pendingGb,
-      COALESCE(SUM(CASE WHEN status IN ('Pending', 'Processing') THEN sale_price ELSE 0 END), 0) as pendingGhs,
+      SUM(CASE WHEN status IN ('Pending', 'Processing', 'Awaiting approval') THEN 1 ELSE 0 END) as pendingCount,
+      COALESCE(SUM(CASE WHEN status IN ('Pending', 'Processing', 'Awaiting approval') THEN volume_gb ELSE 0 END), 0) as pendingGb,
+      COALESCE(SUM(CASE WHEN status IN ('Pending', 'Processing', 'Awaiting approval') THEN sale_price ELSE 0 END), 0) as pendingGhs,
       COALESCE(SUM(sale_price), 0) as totalSpent
     FROM orders
     WHERE user_id = ? AND date(created_at) = date('now')
@@ -563,8 +571,8 @@ app.get('/api/orders', requireAuth, (req, res) => {
     SELECT
       COUNT(*) as total,
       SUM(CASE WHEN status = 'Delivered' THEN 1 ELSE 0 END) as completed,
-      SUM(CASE WHEN status IN ('Pending', 'Processing') THEN 1 ELSE 0 END) as processing,
-      SUM(CASE WHEN status = 'Failed' THEN 1 ELSE 0 END) as failed
+      SUM(CASE WHEN status IN ('Pending', 'Processing', 'Awaiting approval') THEN 1 ELSE 0 END) as processing,
+      SUM(CASE WHEN status IN ('Failed', 'Refunded') THEN 1 ELSE 0 END) as failed
     FROM orders WHERE user_id = ?
   `).get(req.user.id);
 
@@ -1552,11 +1560,13 @@ app.get('/api/admin/overview', requireRole('super_admin'), (_req, res) => {
     SELECT
       COUNT(*) as totalOrders,
       SUM(CASE WHEN status = 'Delivered' THEN 1 ELSE 0 END) as deliveredOrders,
-      SUM(CASE WHEN status IN ('Pending', 'Processing') THEN 1 ELSE 0 END) as pendingOrders,
-      COALESCE(SUM(CASE WHEN status != 'Failed' THEN sale_price ELSE 0 END), 0) as grossSales,
-      COALESCE(SUM(CASE WHEN status != 'Failed' THEN supplier_cost ELSE 0 END), 0) as supplierCost,
-      COALESCE(SUM(CASE WHEN status != 'Failed' THEN agent_profit ELSE 0 END), 0) as agentCommissions,
-      COALESCE(SUM(CASE WHEN status != 'Failed' THEN platform_profit ELSE 0 END), 0) as netPlatformProfit
+      SUM(CASE WHEN status IN ('Pending', 'Processing', 'Awaiting approval') THEN 1 ELSE 0 END) as pendingOrders,
+      SUM(CASE WHEN status = 'Awaiting approval' THEN 1 ELSE 0 END) as awaitingApprovalOrders,
+      SUM(CASE WHEN status IN ('Awaiting approval', 'Pending', 'Failed', 'Refunded') THEN 1 ELSE 0 END) as pendingOrFailedOrders,
+      COALESCE(SUM(CASE WHEN status NOT IN ('Failed', 'Refunded', 'Awaiting approval') THEN sale_price ELSE 0 END), 0) as grossSales,
+      COALESCE(SUM(CASE WHEN status NOT IN ('Failed', 'Refunded', 'Awaiting approval') THEN supplier_cost ELSE 0 END), 0) as supplierCost,
+      COALESCE(SUM(CASE WHEN status NOT IN ('Failed', 'Refunded', 'Awaiting approval') THEN agent_profit ELSE 0 END), 0) as agentCommissions,
+      COALESCE(SUM(CASE WHEN status NOT IN ('Failed', 'Refunded', 'Awaiting approval') THEN platform_profit ELSE 0 END), 0) as netPlatformProfit
     FROM orders
   `).get();
 
@@ -1578,6 +1588,8 @@ app.get('/api/admin/overview', requireRole('super_admin'), (_req, res) => {
   const pendingWithdrawals = db.prepare("SELECT COUNT(*) as c FROM withdrawals WHERE status = 'Pending'").get().c;
   const openComplaints = db.prepare("SELECT COUNT(*) as c FROM complaints WHERE status = 'Resolving'").get().c;
   const pendingManualPayments = db.prepare("SELECT COUNT(*) as c FROM payment_intents WHERE provider = 'manual_momo' AND status = 'pending'").get().c;
+  const unreadNotifications = db.prepare('SELECT COUNT(*) as c FROM admin_notifications WHERE is_read = 0').get().c;
+  const notifications = db.prepare('SELECT * FROM admin_notifications ORDER BY id DESC LIMIT 20').all();
 
   const recentOrders = db.prepare('SELECT * FROM orders ORDER BY id DESC LIMIT 10').all();
   const totalMonetization = Number((Number(orderStats.netPlatformProfit || 0) + Number(afaRevenue || 0) + withdrawalFees).toFixed(2));
@@ -1587,6 +1599,8 @@ app.get('/api/admin/overview', requireRole('super_admin'), (_req, res) => {
       total: orderStats.totalOrders || 0,
       delivered: orderStats.deliveredOrders || 0,
       pending: orderStats.pendingOrders || 0,
+      awaitingApproval: orderStats.awaitingApprovalOrders || 0,
+      pendingOrFailed: orderStats.pendingOrFailedOrders || 0,
       grossSales: Number((orderStats.grossSales || 0).toFixed(2)),
       supplierCost: Number((orderStats.supplierCost || 0).toFixed(2)),
       agentCommissions: Number((orderStats.agentCommissions || 0).toFixed(2)),
@@ -1612,7 +1626,11 @@ app.get('/api/admin/overview', requireRole('super_admin'), (_req, res) => {
       pendingWithdrawals,
       openComplaints,
       pendingManualPayments,
+      awaitingApprovalOrders: orderStats.awaitingApprovalOrders || 0,
+      pendingOrFailedOrders: orderStats.pendingOrFailedOrders || 0,
+      unreadNotifications,
     },
+    notifications,
     recentOrders,
   });
 });
@@ -1798,17 +1816,23 @@ app.get('/api/admin/orders', requireRole('super_admin'), (req, res) => {
   res.json({ orders });
 });
 
-app.patch('/api/admin/orders/:id', requireRole('super_admin'), (req, res) => {
+app.patch('/api/admin/orders/:id', requireRole('super_admin'), async (req, res) => {
   const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found' });
   const { status, refundWallet = true } = req.body || {};
-  if (!['Pending', 'Processing', 'Delivered', 'Failed'].includes(status)) {
+  if (!['Pending', 'Processing', 'Awaiting approval', 'Delivered', 'Failed', 'Refunded'].includes(status)) {
     return res.status(400).json({ error: 'Invalid status' });
   }
 
-  // Refund wallet once if transitioning to Failed
-  if (status === 'Failed' && order.status !== 'Failed' && refundWallet) {
-    refundOrderWalletIfNeeded(order.id, 'SUPER ADMIN', `Refund for failed order ${order.order_code}`);
+  // Refund customer once if transitioning to Failed or Refunded
+  if ((status === 'Failed' || status === 'Refunded') && order.status !== status && refundWallet) {
+    const refunded = await refundOrderAutomatically(
+      order.id,
+      'SUPER ADMIN',
+      `Refund for ${status.toLowerCase()} order ${order.order_code}`,
+      status
+    );
+    return res.json({ ok: true, refunded });
   }
 
   db.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?').run(status, new Date().toISOString(), order.id);
@@ -1819,10 +1843,27 @@ app.post('/api/admin/orders/:id/dispatch', requireRole('super_admin'), async (re
   const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found' });
 
-  if (order.supplier_dispatched_at || ['Delivered', 'Processing', 'Failed'].includes(order.status)) {
+  if (order.supplier_dispatched_at || ['Delivered', 'Processing', 'Failed', 'Refunded'].includes(order.status)) {
     return res.status(409).json({
       error: `Order ${order.order_code} was already dispatched/finalized (${order.status}) and cannot be re-sent.`,
     });
+  }
+
+  if (order.status === 'Awaiting approval') {
+    try {
+      const updatedOrder = await retryOrderDispatch(order.id);
+      return res.json({
+        ok: true,
+        order: updatedOrder,
+        result: {
+          status: updatedOrder.status,
+          source: updatedOrder.fulfillment_source,
+          response: updatedOrder.fulfillment_response,
+        },
+      });
+    } catch (err) {
+      return res.status(409).json({ error: err?.message || 'Unable to retry order' });
+    }
   }
 
   const result = await dispatchOrderToSupplier(order);
@@ -1830,19 +1871,77 @@ app.post('/api/admin/orders/:id/dispatch', requireRole('super_admin'), async (re
     return res.status(409).json({ error: result.response });
   }
 
-  db.prepare('UPDATE orders SET status = ?, fulfillment_source = ?, fulfillment_response = ?, updated_at = ? WHERE id = ?').run(
+  db.prepare('UPDATE orders SET status = ?, fulfillment_source = ?, fulfillment_response = ?, customer_notice = ?, next_retry_at = ?, updated_at = ? WHERE id = ?').run(
     result.status,
     result.source,
     result.response,
+    result.customerNotice || '',
+    result.status === 'Awaiting approval' ? new Date(Date.now() + 10 * 60 * 1000).toISOString() : '',
     new Date().toISOString(),
     order.id
   );
 
   if (result.status === 'Failed' && result.shouldRefund) {
-    refundOrderWalletIfNeeded(order.id, 'AUTO REFUND', `Auto-refund (${order.order_code}): ${result.response}`);
+    await refundOrderAutomatically(order.id, 'AUTO REFUND', `Auto-refund (${order.order_code}): ${result.response}`, 'Failed');
   }
 
   res.json({ ok: true, result });
+});
+
+app.post('/api/admin/orders/:id/retry', requireRole('super_admin'), async (req, res) => {
+  try {
+    const updatedOrder = await retryOrderDispatch(req.params.id);
+    res.json({
+      ok: true,
+      order: updatedOrder,
+      status: updatedOrder.status,
+      response: updatedOrder.fulfillment_response,
+    });
+  } catch (err) {
+    const msg = err?.message || 'Retry failed';
+    const statusCode = /not found/i.test(msg) ? 404 : /already|cannot be retried/i.test(msg) ? 409 : 500;
+    res.status(statusCode).json({ error: msg });
+  }
+});
+
+app.post('/api/admin/orders/:id/refund', requireRole('super_admin'), async (req, res) => {
+  const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  if (order.status === 'Delivered' || order.status === 'Refunded') {
+    return res.status(409).json({ error: `Order ${order.order_code} is already ${order.status}.` });
+  }
+  const result = await refundOrderAutomatically(
+    order.id,
+    'SUPER ADMIN',
+    req.body?.reason || `Refunded by Super Admin (${order.order_code})`,
+    'Refunded'
+  );
+  res.json({ ok: true, ...result });
+});
+
+app.post('/api/admin/orders/process-awaiting', requireRole('super_admin'), async (_req, res) => {
+  try {
+    const summary = await processAwaitingApprovalQueue();
+    res.json({ ok: true, ...summary });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Queue processing failed' });
+  }
+});
+
+app.get('/api/admin/notifications', requireRole('super_admin'), (_req, res) => {
+  const notifications = db.prepare('SELECT * FROM admin_notifications ORDER BY id DESC LIMIT 50').all();
+  const unreadCount = db.prepare('SELECT COUNT(*) as c FROM admin_notifications WHERE is_read = 0').get().c;
+  res.json({ notifications, unreadCount });
+});
+
+app.post('/api/admin/notifications/read', requireRole('super_admin'), (req, res) => {
+  const { id } = req.body || {};
+  if (id) {
+    db.prepare('UPDATE admin_notifications SET is_read = 1 WHERE id = ?').run(Number(id));
+  } else {
+    db.prepare('UPDATE admin_notifications SET is_read = 1 WHERE is_read = 0').run();
+  }
+  res.json({ ok: true });
 });
 
 app.get('/api/admin/afa-orders', requireRole('super_admin'), (_req, res) => {
@@ -2342,4 +2441,9 @@ if (fs.existsSync(distDir)) {
 
 app.listen(PORT, () => {
   console.log(`BOSS_BUNDLE server running on http://localhost:${PORT}`);
+  setInterval(() => {
+    processAwaitingApprovalQueue().catch((err) => {
+      console.error('Awaiting-approval retry scheduler error:', err?.message || err);
+    });
+  }, 60 * 1000);
 });

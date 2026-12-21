@@ -99,10 +99,26 @@ export function initDatabase() {
       status TEXT NOT NULL DEFAULT 'Pending',
       fulfillment_source TEXT DEFAULT 'sandbox',
       fulfillment_response TEXT DEFAULT '',
+      customer_notice TEXT DEFAULT '',
       supplier_dispatched_at TEXT DEFAULT '',
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      last_retry_at TEXT DEFAULT '',
+      next_retry_at TEXT DEFAULT '',
       refunded INTEGER NOT NULL DEFAULT 0,
+      refund_method TEXT DEFAULT '',
+      refund_reference TEXT DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      order_code TEXT DEFAULT '',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS afa_orders (
@@ -255,6 +271,24 @@ export function initDatabase() {
   }
   if (!ordCols.includes('refunded')) {
     db.exec('ALTER TABLE orders ADD COLUMN refunded INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!ordCols.includes('customer_notice')) {
+    db.exec("ALTER TABLE orders ADD COLUMN customer_notice TEXT DEFAULT '';");
+  }
+  if (!ordCols.includes('retry_count')) {
+    db.exec('ALTER TABLE orders ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!ordCols.includes('last_retry_at')) {
+    db.exec("ALTER TABLE orders ADD COLUMN last_retry_at TEXT DEFAULT '';");
+  }
+  if (!ordCols.includes('next_retry_at')) {
+    db.exec("ALTER TABLE orders ADD COLUMN next_retry_at TEXT DEFAULT '';");
+  }
+  if (!ordCols.includes('refund_method')) {
+    db.exec("ALTER TABLE orders ADD COLUMN refund_method TEXT DEFAULT '';");
+  }
+  if (!ordCols.includes('refund_reference')) {
+    db.exec("ALTER TABLE orders ADD COLUMN refund_reference TEXT DEFAULT '';");
   }
   const storeCols = db.prepare("PRAGMA table_info(stores)").all().map((c) => c.name);
   if (!storeCols.includes('custom_domain')) db.exec("ALTER TABLE stores ADD COLUMN custom_domain TEXT DEFAULT '';");
@@ -416,4 +450,10 @@ export function logApiActivity(category, provider, endpoint, statusCode, success
   db.prepare(
     'INSERT INTO api_logs (category, provider, endpoint, status_code, success, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
   ).run(category, provider, endpoint, statusCode || 0, success ? 1 : 0, summary, new Date().toISOString());
+}
+
+export function createAdminNotification(type, title, message, orderCode = '') {
+  db.prepare(
+    'INSERT INTO admin_notifications (type, title, message, order_code, is_read, created_at) VALUES (?, ?, ?, ?, 0, ?)'
+  ).run(type, title, message, orderCode, new Date().toISOString());
 }

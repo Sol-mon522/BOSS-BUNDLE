@@ -1,6 +1,6 @@
-import { db, getSettingsMap } from './db.js';
+import { db, getSettingsMap, createAdminNotification } from './db.js';
 import { generateCode } from './auth.js';
-import { dispatchOrderToSupplier } from './services/integrations.js';
+import { dispatchOrderToSupplier, refundPaystackTransaction } from './services/integrations.js';
 
 export function recordTransaction({
   userId,
@@ -36,34 +36,94 @@ export function recordTransaction({
 }
 
 /**
- * Idempotently refund a failed order to the buyer's wallet (only once per order).
+ * Idempotently refund an order to the customer's wallet or via Paystack (only once per order).
  */
-export function refundOrderWalletIfNeeded(orderId, sourceLabel = 'AUTO REFUND', reason = '') {
+export async function refundOrderAutomatically(
+  orderId,
+  sourceLabel = 'AUTO REFUND',
+  reason = '',
+  finalStatus = 'Refunded'
+) {
   const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
-  if (!order || !order.user_id || order.refunded) return false;
-  if (order.payment_method !== 'wallet') return false;
+  if (!order || order.refunded) return { ok: false, reason: 'Already refunded or missing' };
 
   const lock = db.prepare('UPDATE orders SET refunded = 1 WHERE id = ? AND refunded = 0').run(order.id);
-  if (lock.changes === 0) return false;
+  if (lock.changes === 0) return { ok: false, reason: 'Refund already claimed' };
 
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(order.user_id);
-  if (!user) return false;
+  let refundMethod = 'wallet';
+  let refundRef = `RF-${generateCode('', 8)}`;
+  let creditedToWallet = false;
 
-  const before = Number(user.wallet_balance);
-  const after = Number((before + Number(order.sale_price)).toFixed(2));
-  db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, user.id);
+  if (order.payment_method === 'paystack' && order.payment_reference) {
+    const ps = await refundPaystackTransaction(order.payment_reference, order.sale_price);
+    if (ps.ok) {
+      refundMethod = ps.mode === 'sandbox' ? 'paystack_sandbox' : 'paystack';
+      refundRef = ps.refundReference || order.payment_reference;
+    } else if (order.user_id) {
+      // Fallback to wallet if Paystack refund API rejects so customer still receives refund
+      refundMethod = 'wallet_fallback';
+      creditedToWallet = true;
+    } else {
+      // Revert lock if neither Paystack nor wallet could complete
+      db.prepare('UPDATE orders SET refunded = 0 WHERE id = ?').run(order.id);
+      return { ok: false, reason: ps.error || 'Paystack refund failed' };
+    }
+  } else if (order.user_id) {
+    creditedToWallet = true;
+  }
 
-  recordTransaction({
-    userId: user.id,
-    type: 'REFUND',
-    source: sourceLabel,
-    amount: Number(order.sale_price),
-    balanceBefore: before,
-    balanceAfter: after,
-    orderCode: order.order_code,
-    description: reason || `Refund for failed order ${order.order_code}`,
-  });
-  return true;
+  if (creditedToWallet && order.user_id) {
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(order.user_id);
+    if (user) {
+      const before = Number(user.wallet_balance);
+      const after = Number((before + Number(order.sale_price)).toFixed(2));
+      db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, user.id);
+      recordTransaction({
+        userId: user.id,
+        type: 'REFUND',
+        source: sourceLabel,
+        amount: Number(order.sale_price),
+        balanceBefore: before,
+        balanceAfter: after,
+        orderCode: order.order_code,
+        reference: refundRef,
+        description: reason || `Refund for order ${order.order_code}`,
+      });
+    }
+  } else if (order.user_id) {
+    const user = db.prepare('SELECT wallet_balance FROM users WHERE id = ?').get(order.user_id);
+    const bal = user ? Number(user.wallet_balance) : 0;
+    recordTransaction({
+      userId: order.user_id,
+      type: 'REFUND',
+      source: 'PAYSTACK REFUND',
+      amount: Number(order.sale_price),
+      balanceBefore: bal,
+      balanceAfter: bal,
+      orderCode: order.order_code,
+      reference: refundRef,
+      description: reason || `Paystack refund for order ${order.order_code}`,
+    });
+  }
+
+  const notice =
+    finalStatus === 'Refunded'
+      ? `Your order (${order.order_code}) was not approved within 24 hours and has been automatically refunded (${refundMethod}).`
+      : order.customer_notice || reason;
+
+  db.prepare(
+    `UPDATE orders SET
+      status = ?, supplier_cost = 0, platform_profit = 0, agent_profit = 0,
+      next_retry_at = '', refund_method = ?, refund_reference = ?,
+      customer_notice = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(finalStatus, refundMethod, refundRef, notice, new Date().toISOString(), order.id);
+
+  return { ok: true, refundMethod, refundReference: refundRef };
+}
+
+export function refundOrderWalletIfNeeded(orderId, sourceLabel = 'AUTO REFUND', reason = '') {
+  return refundOrderAutomatically(orderId, sourceLabel, reason, 'Failed');
 }
 
 /**
@@ -93,8 +153,8 @@ export async function createAndDispatchOrder({
       order_code, user_id, buyer_email, store_id, agent_id, package_id,
       network, package_label, volume_gb, beneficiary_phone,
       supplier_cost, base_price, sale_price, agent_profit, platform_profit, payment_method, payment_reference,
-      status, fulfillment_source, fulfillment_response, supplier_dispatched_at, refunded, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'pending', '', '', 0, ?, ?)`
+      status, fulfillment_source, fulfillment_response, customer_notice, supplier_dispatched_at, retry_count, last_retry_at, next_retry_at, refunded, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'pending', '', '', '', 0, '', '', 0, ?, ?)`
   ).run(
     orderCode,
     userId,
@@ -120,21 +180,198 @@ export async function createAndDispatchOrder({
   const created = db.prepare('SELECT * FROM orders WHERE order_code = ?').get(orderCode);
   const dispatchResult = await dispatchOrderToSupplier(created, { fromVerifiedWebhook });
 
+  const isSkipped = dispatchResult.status === 'Awaiting approval' || dispatchResult.supplierCharged === false;
+  const effectiveSupplierCost = isSkipped ? 0 : Number(supplierCost.toFixed(2));
+  const effectivePlatformProfit = isSkipped ? 0 : platformProfit;
+  const nextRetry =
+    dispatchResult.status === 'Awaiting approval'
+      ? new Date(Date.now() + 10 * 60 * 1000).toISOString()
+      : '';
+
   db.prepare(
-    'UPDATE orders SET status = ?, fulfillment_source = ?, fulfillment_response = ?, updated_at = ? WHERE id = ?'
+    `UPDATE orders SET
+      status = ?, supplier_cost = ?, platform_profit = ?,
+      fulfillment_source = ?, fulfillment_response = ?, customer_notice = ?,
+      next_retry_at = ?, updated_at = ?
+     WHERE id = ?`
   ).run(
     dispatchResult.status,
+    effectiveSupplierCost,
+    effectivePlatformProfit,
     dispatchResult.source,
     dispatchResult.response,
+    dispatchResult.customerNotice || '',
+    nextRetry,
     new Date().toISOString(),
     created.id
   );
 
   if (dispatchResult.status === 'Failed' && dispatchResult.shouldRefund) {
-    refundOrderWalletIfNeeded(created.id, 'AUTO REFUND', `Auto-refund (${orderCode}): ${dispatchResult.response}`);
+    await refundOrderAutomatically(
+      created.id,
+      'AUTO REFUND',
+      `Auto-refund (${orderCode}): ${dispatchResult.response}`,
+      'Failed'
+    );
   }
 
   return db.prepare('SELECT * FROM orders WHERE id = ?').get(created.id);
+}
+
+/**
+ * Retry a single order (used by Admin "Retry order" button and 10-minute scheduler).
+ */
+export async function retryOrderDispatch(orderId) {
+  const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+  if (!order) throw new Error('Order not found');
+  if (['Delivered', 'Processing', 'Refunded'].includes(order.status) || order.refunded) {
+    throw new Error(`Order ${order.order_code} is already ${order.status} and cannot be retried.`);
+  }
+
+  const pkg = db.prepare('SELECT * FROM packages WHERE id = ?').get(order.package_id);
+  const pkgSupplierCost = Number(pkg?.supplier_cost || order.base_price * 0.92 || 0);
+  const nextAttempt = Number(order.retry_count || 0) + 1;
+  const now = new Date().toISOString();
+
+  const dispatchResult = await dispatchOrderToSupplier(
+    { ...order, supplier_cost: pkgSupplierCost },
+    { allowRetry: true, attemptNumber: nextAttempt }
+  );
+
+  if (dispatchResult.blocked) {
+    throw new Error(dispatchResult.response);
+  }
+
+  if (dispatchResult.status === 'Delivered') {
+    const platProfit = Math.max(
+      0,
+      Number((Number(order.sale_price) - Number(order.agent_profit || 0) - pkgSupplierCost).toFixed(2))
+    );
+    db.prepare(
+      `UPDATE orders SET
+        status = 'Delivered', supplier_cost = ?, platform_profit = ?,
+        fulfillment_source = ?, fulfillment_response = ?,
+        customer_notice = ?, retry_count = ?, last_retry_at = ?, next_retry_at = '', updated_at = ?
+       WHERE id = ?`
+    ).run(
+      Number(pkgSupplierCost.toFixed(2)),
+      platProfit,
+      dispatchResult.source,
+      dispatchResult.response,
+      'Your number was approved and your data bundle has been delivered!',
+      nextAttempt,
+      now,
+      now,
+      order.id
+    );
+    createAdminNotification(
+      'order_delivered',
+      'Retry Succeeded — Order Delivered',
+      `Order ${order.order_code} (${order.network} ${order.package_label} to ${order.beneficiary_phone}) was approved and delivered on retry #${nextAttempt}.`,
+      order.order_code
+    );
+  } else if (dispatchResult.status === 'Awaiting approval') {
+    const nextRetry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    db.prepare(
+      `UPDATE orders SET
+        status = 'Awaiting approval', supplier_cost = 0, platform_profit = 0,
+        fulfillment_source = ?, fulfillment_response = ?,
+        customer_notice = ?, retry_count = ?, last_retry_at = ?, next_retry_at = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      dispatchResult.source,
+      dispatchResult.response,
+      dispatchResult.customerNotice || "Your number needs MTN approval, we'll deliver once approved",
+      nextAttempt,
+      now,
+      nextRetry,
+      now,
+      order.id
+    );
+  } else if (dispatchResult.status === 'Failed' && dispatchResult.shouldRefund) {
+    db.prepare(
+      `UPDATE orders SET
+        status = 'Failed', supplier_cost = 0, platform_profit = 0,
+        fulfillment_source = ?, fulfillment_response = ?,
+        retry_count = ?, last_retry_at = ?, next_retry_at = '', updated_at = ?
+       WHERE id = ?`
+    ).run(dispatchResult.source, dispatchResult.response, nextAttempt, now, now, order.id);
+
+    await refundOrderAutomatically(
+      order.id,
+      'AUTO REFUND',
+      `Auto-refund (${order.order_code}): ${dispatchResult.response}`,
+      'Failed'
+    );
+  } else {
+    db.prepare(
+      `UPDATE orders SET
+        status = ?, fulfillment_source = ?, fulfillment_response = ?,
+        customer_notice = ?, retry_count = ?, last_retry_at = ?, next_retry_at = '', updated_at = ?
+       WHERE id = ?`
+    ).run(
+      dispatchResult.status,
+      dispatchResult.source,
+      dispatchResult.response,
+      dispatchResult.customerNotice || '',
+      nextAttempt,
+      now,
+      now,
+      order.id
+    );
+  }
+
+  return db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
+}
+
+/**
+ * Background scheduler: every 10 minutes retry "Awaiting approval" orders up to 24 hours;
+ * after 24 hours, automatically refund and mark "Refunded".
+ */
+export async function processAwaitingApprovalQueue(maxAgeMs = 24 * 60 * 60 * 1000) {
+  const rows = db
+    .prepare("SELECT * FROM orders WHERE status = 'Awaiting approval' AND refunded = 0")
+    .all();
+
+  const nowMs = Date.now();
+  const summary = { checked: rows.length, retried: 0, delivered: 0, refunded: 0 };
+
+  for (const order of rows) {
+    const createdMs = Date.parse(order.created_at);
+    const ageMs = Number.isFinite(createdMs) ? nowMs - createdMs : 0;
+
+    if (ageMs >= maxAgeMs) {
+      const rf = await refundOrderAutomatically(
+        order.id,
+        'AUTO REFUND 24H',
+        `Order ${order.order_code} was not approved within 24 hours; refunded automatically.`,
+        'Refunded'
+      );
+      if (rf.ok) {
+        summary.refunded += 1;
+        createAdminNotification(
+          'order_refunded_24h',
+          '24h Timeout — Order Auto-Refunded',
+          `Order ${order.order_code} (${order.beneficiary_phone}) was not approved within 24 hours and has been automatically refunded (${rf.refundMethod}).`,
+          order.order_code
+        );
+      }
+      continue;
+    }
+
+    const nextRetryMs = order.next_retry_at ? Date.parse(order.next_retry_at) : 0;
+    if (!nextRetryMs || nowMs >= nextRetryMs) {
+      try {
+        const updated = await retryOrderDispatch(order.id);
+        summary.retried += 1;
+        if (updated.status === 'Delivered') summary.delivered += 1;
+      } catch {
+        // Keep in queue for next cycle
+      }
+    }
+  }
+
+  return summary;
 }
 
 /**
