@@ -196,6 +196,7 @@ export function initDatabase() {
       api_key TEXT DEFAULT '',
       api_secret TEXT DEFAULT '',
       endpoint_path TEXT DEFAULT '/orders',
+      test_endpoint_path TEXT DEFAULT '',
       http_method TEXT DEFAULT 'POST',
       payload_template TEXT DEFAULT '{"network":"{{network_code}}","volume":"{{volume_gb}}","phone":"{{phone}}","reference":"{{reference}}"}',
       network_map_json TEXT DEFAULT '{"AT - iShare":"ishare","TELECEL":"telecel","MTN":"mtn","AT - BigTime":"bigtime"}',
@@ -254,6 +255,9 @@ export function initDatabase() {
 
   const spCols = db.prepare("PRAGMA table_info(store_packages)").all().map((c) => c.name);
   if (!spCols.includes('sub_agent_price')) db.exec("ALTER TABLE store_packages ADD COLUMN sub_agent_price REAL;");
+
+  const supCols = db.prepare("PRAGMA table_info(supplier_apis)").all().map((c) => c.name);
+  if (!supCols.includes('test_endpoint_path')) db.exec("ALTER TABLE supplier_apis ADD COLUMN test_endpoint_path TEXT DEFAULT '';");
 
   seedInitialData();
 }

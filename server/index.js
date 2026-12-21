@@ -13,6 +13,8 @@ import {
   verifyExternalPayment,
   verifyPaystackWebhookSignature,
   dispatchOrderToSupplier,
+  buildSupplierAuthHeaders,
+  joinSupplierUrl,
 } from './services/integrations.js';
 import { recordTransaction, createAndDispatchOrder, settlePaymentIntent } from './settlement.js';
 
@@ -1948,6 +1950,7 @@ app.post('/api/admin/integrations/supplier', requireRole('super_admin'), (req, r
     apiKey = '',
     apiSecret = '',
     endpointPath = '/orders',
+    testEndpointPath = '',
     httpMethod = 'POST',
     payloadTemplate = '{"network":"{{network_code}}","volume":"{{volume_gb}}","phone":"{{phone}}","reference":"{{reference}}"}',
     networkMap = { 'AT - iShare': 'ishare', TELECEL: 'telecel', MTN: 'mtn', 'AT - BigTime': 'bigtime' },
@@ -1956,17 +1959,18 @@ app.post('/api/admin/integrations/supplier', requireRole('super_admin'), (req, r
   if (!name) return res.status(400).json({ error: 'Supplier API name is required.' });
 
   const info = db.prepare(
-    `INSERT INTO supplier_apis (name, enabled, base_url, auth_type, auth_header_name, api_key, api_secret, endpoint_path, http_method, payload_template, network_map_json, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO supplier_apis (name, enabled, base_url, auth_type, auth_header_name, api_key, api_secret, endpoint_path, test_endpoint_path, http_method, payload_template, network_map_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     name,
     enabled ? 1 : 0,
-    baseUrl,
+    String(baseUrl).trim(),
     authType,
     authHeaderName,
     apiKey,
     apiSecret,
     endpointPath,
+    testEndpointPath,
     httpMethod,
     payloadTemplate,
     JSON.stringify(networkMap),
@@ -1984,18 +1988,19 @@ app.put('/api/admin/integrations/supplier/:id', requireRole('super_admin'), (req
   db.prepare(
     `UPDATE supplier_apis SET
       name = ?, enabled = ?, base_url = ?, auth_type = ?, auth_header_name = ?,
-      api_key = ?, api_secret = ?, endpoint_path = ?, http_method = ?,
+      api_key = ?, api_secret = ?, endpoint_path = ?, test_endpoint_path = ?, http_method = ?,
       payload_template = ?, network_map_json = ?, updated_at = ?
      WHERE id = ?`
   ).run(
     b.name ?? existing.name,
     b.enabled !== undefined ? (b.enabled ? 1 : 0) : existing.enabled,
-    b.baseUrl ?? existing.base_url,
+    b.baseUrl !== undefined ? String(b.baseUrl).trim() : existing.base_url,
     b.authType ?? existing.auth_type,
     b.authHeaderName ?? existing.auth_header_name,
     b.apiKey ?? existing.api_key,
     b.apiSecret ?? existing.api_secret,
     b.endpointPath ?? existing.endpoint_path,
+    b.testEndpointPath !== undefined ? String(b.testEndpointPath).trim() : existing.test_endpoint_path,
     b.httpMethod ?? existing.http_method,
     b.payloadTemplate ?? existing.payload_template,
     b.networkMap ? JSON.stringify(b.networkMap) : existing.network_map_json,
@@ -2005,33 +2010,80 @@ app.put('/api/admin/integrations/supplier/:id', requireRole('super_admin'), (req
   res.json({ ok: true });
 });
 
+app.delete('/api/admin/integrations/supplier/:id', requireRole('super_admin'), (req, res) => {
+  db.prepare('DELETE FROM supplier_apis WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
+});
+
 app.post('/api/admin/integrations/supplier/:id/test', requireRole('super_admin'), async (req, res) => {
-  const s = db.prepare('SELECT * FROM supplier_apis WHERE id = ?').get(req.params.id);
-  if (!s) return res.status(404).json({ error: 'Supplier API not found' });
+  const saved = db.prepare('SELECT * FROM supplier_apis WHERE id = ?').get(req.params.id);
+  if (!saved) return res.status(404).json({ error: 'Supplier API not found' });
+
+  // Allow testing with live unsaved form values passed in req.body
+  const b = req.body || {};
+  const s = {
+    ...saved,
+    base_url: b.baseUrl !== undefined ? String(b.baseUrl).trim() : saved.base_url,
+    auth_type: b.authType ?? saved.auth_type,
+    auth_header_name: b.authHeaderName ?? saved.auth_header_name,
+    api_key: b.apiKey ?? saved.api_key,
+    api_secret: b.apiSecret ?? saved.api_secret,
+    endpoint_path: b.endpointPath ?? saved.endpoint_path,
+    test_endpoint_path: b.testEndpointPath !== undefined ? String(b.testEndpointPath).trim() : saved.test_endpoint_path,
+  };
+
   if (!s.base_url) return res.status(400).json({ ok: false, message: 'Enter a Base URL first.' });
 
   try {
-    const headers = {};
-    if (s.api_key) {
-      if (s.auth_type === 'bearer') headers['Authorization'] = `Bearer ${s.api_key}`;
-      else if (s.auth_type === 'x-api-key') headers['X-API-Key'] = s.api_key;
-      else headers[s.auth_header_name || 'Authorization'] = s.api_key;
+    const headers = buildSupplierAuthHeaders(s, false);
+
+    // Build candidate URLs to test so a bare base URL returning 404 doesn't mask a working REST API
+    const candidates = s.test_endpoint_path
+      ? [joinSupplierUrl(s.base_url, s.test_endpoint_path)]
+      : [
+          s.base_url.trim().replace(/\/+$/, ''),
+          joinSupplierUrl(s.base_url, '/packages'),
+          joinSupplierUrl(s.base_url, '/bundles'),
+          joinSupplierUrl(s.base_url, '/balance'),
+          joinSupplierUrl(s.base_url, '/wallet'),
+          joinSupplierUrl(s.base_url, '/health'),
+        ];
+
+    let bestResult = null;
+    for (const url of candidates) {
+      const r = await fetch(url, { method: 'GET', headers });
+      const bodySnippet = (await r.text()).slice(0, 180).replace(/\s+/g, ' ').trim();
+      bestResult = { url, status: r.status, ok: r.ok, bodySnippet };
+      if (r.ok || r.status === 401 || r.status === 403) {
+        break;
+      }
+      if (s.test_endpoint_path) break;
     }
-    const r = await fetch(s.base_url, { method: 'GET', headers });
-    const statusText = `HTTP ${r.status} (${r.ok ? 'Reachable' : 'Responded with error'})`;
+
+    let statusText = '';
+    if (bestResult.ok) {
+      statusText = `Connected! HTTP ${bestResult.status} on ${bestResult.url}`;
+    } else if (bestResult.status === 401 || bestResult.status === 403) {
+      statusText = `Reachable, but API key/auth rejected (HTTP ${bestResult.status}) on ${bestResult.url}. Check Auth Type & API Key.`;
+    } else if (bestResult.status === 404) {
+      statusText = `Server reachable, but HTTP 404 at ${bestResult.url}. Enter your provider's GET Test/Balance/Packages path (e.g. /packages or /wallet/balance) in "Test Path (GET)".`;
+    } else {
+      statusText = `HTTP ${bestResult.status} on ${bestResult.url}${bestResult.bodySnippet ? ` — ${bestResult.bodySnippet}` : ''}`;
+    }
+
     db.prepare('UPDATE supplier_apis SET last_test_status = ?, last_test_at = ? WHERE id = ?').run(
       statusText,
       new Date().toISOString(),
-      s.id
+      saved.id
     );
-    logApiActivity('supplier', s.name, s.base_url, r.status, r.ok, statusText);
-    res.json({ ok: r.ok, status: r.status, message: statusText });
+    logApiActivity('supplier', s.name, bestResult.url, bestResult.status, bestResult.ok, statusText);
+    res.json({ ok: bestResult.ok, status: bestResult.status, message: statusText, preview: bestResult.bodySnippet });
   } catch (err) {
     const msg = `Connection failed: ${err.message}`;
     db.prepare('UPDATE supplier_apis SET last_test_status = ?, last_test_at = ? WHERE id = ?').run(
       msg,
       new Date().toISOString(),
-      s.id
+      saved.id
     );
     logApiActivity('supplier', s.name, s.base_url, 0, false, msg);
     res.json({ ok: false, message: msg });
