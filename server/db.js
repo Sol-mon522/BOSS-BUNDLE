@@ -303,6 +303,15 @@ export function initDatabase() {
   if (!supCols.includes('test_endpoint_path')) db.exec("ALTER TABLE supplier_apis ADD COLUMN test_endpoint_path TEXT DEFAULT '';");
   if (!supCols.includes('balance_endpoint_path')) db.exec("ALTER TABLE supplier_apis ADD COLUMN balance_endpoint_path TEXT DEFAULT '';");
 
+  const piCols = db.prepare("PRAGMA table_info(payment_intents)").all().map((c) => c.name);
+  if (!piCols.includes('webhook_verified')) db.exec('ALTER TABLE payment_intents ADD COLUMN webhook_verified INTEGER NOT NULL DEFAULT 0;');
+  if (!piCols.includes('server_verified')) db.exec('ALTER TABLE payment_intents ADD COLUMN server_verified INTEGER NOT NULL DEFAULT 0;');
+  if (!piCols.includes('verified_amount')) db.exec('ALTER TABLE payment_intents ADD COLUMN verified_amount REAL NOT NULL DEFAULT 0;');
+  if (!piCols.includes('paystack_status')) db.exec("ALTER TABLE payment_intents ADD COLUMN paystack_status TEXT DEFAULT '';");
+  if (!piCols.includes('failure_reason')) db.exec("ALTER TABLE payment_intents ADD COLUMN failure_reason TEXT DEFAULT '';");
+  if (!piCols.includes('verified_at')) db.exec("ALTER TABLE payment_intents ADD COLUMN verified_at TEXT DEFAULT '';");
+  if (!piCols.includes('result_json')) db.exec("ALTER TABLE payment_intents ADD COLUMN result_json TEXT DEFAULT '{}';");
+
   seedInitialData();
 }
 

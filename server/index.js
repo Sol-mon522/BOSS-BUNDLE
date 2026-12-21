@@ -8,10 +8,13 @@ import { db, initDatabase, getSettingsMap, logApiActivity } from './db.js';
 import { hashPassword, verifyPassword, signToken, verifyToken, generateCode } from './auth.js';
 import {
   getGateway,
+  getPaystackCredentials,
   getEnabledGatewaysPublic,
   initializePayment,
   verifyExternalPayment,
+  submitPaystackChargeOtp,
   verifyPaystackWebhookSignature,
+  mapGhanaMomoProvider,
   dispatchOrderToSupplier,
   buildSupplierAuthHeaders,
   joinSupplierUrl,
@@ -381,7 +384,7 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
         error: 'Super Admin accounts manage and monetize BOSS_BUNDLE and do not purchase data bundles.',
       });
     }
-    const { items, paymentMethod = 'wallet', callbackUrl, momoPhone = '', momoNetwork = 'MTN MoMo', directMomo = false } = req.body || {};
+    const { items, paymentMethod = 'paystack', callbackUrl, momoPhone = '', momoNetwork = '', directMomo } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'At least one bundle item is required.' });
     }
@@ -456,13 +459,17 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
       return res.json({ paid: true, orders: createdOrders, walletBalance: runningBalance });
     }
 
-    // External payment gateway checkout (Paystack / Hubtel Ghana MoMo)
-    const reference = `BB-ORD-${generateCode('', 10)}`;
+    // External payment gateway checkout (Direct Paystack MoMo by default; unique reference per order)
+    const reference = `BB-PS-${generateCode('', 12)}`;
+    const cleanMomoPhone = String(momoPhone || resolvedItems[0]?.beneficiaryPhone || '').replace(/\D/g, '');
+    const effectiveMomoNetwork = momoNetwork || resolvedItems[0]?.pkg?.network || 'MTN';
+    const isDirectMomo = paymentMethod === 'paystack' ? directMomo !== false && Boolean(cleanMomoPhone) : false;
     const metadata = {
       buyerEmail: req.user.email,
-      directMomo: Boolean(directMomo && momoPhone),
-      momoPhone: momoPhone ? String(momoPhone).replace(/\D/g, '') : '',
-      momoNetwork,
+      directMomo: isDirectMomo,
+      momoPhone: cleanMomoPhone,
+      momoNetwork: effectiveMomoNetwork,
+      momoProvider: mapGhanaMomoProvider(effectiveMomoNetwork, cleanMomoPhone),
       description: `BOSS_BUNDLE order (${resolvedItems.length} item)`,
       items: resolvedItems.map((i) => ({
         packageId: i.packageId,
@@ -604,7 +611,7 @@ app.get('/api/afa-orders', requireAuth, (req, res) => {
 
 app.post('/api/afa-orders', requireAuth, async (req, res) => {
   try {
-    const { fullName, phone, idNumber, dob, location, paymentMethod = 'wallet', callbackUrl } = req.body || {};
+    const { fullName, phone, idNumber, dob, location, paymentMethod = 'paystack', callbackUrl, momoPhone = '', momoNetwork = 'MTN' } = req.body || {};
     if (!fullName || !phone || !idNumber || !dob || !location) {
       return res.status(400).json({ error: 'All AFA registration fields are required.' });
     }
@@ -641,8 +648,18 @@ app.post('/api/afa-orders', requireAuth, async (req, res) => {
       return res.status(201).json({ paid: true, orderCode, walletBalance: after });
     }
 
-    const reference = `BB-AFA-${generateCode('', 10)}`;
-    const metadata = { fullName, phone, idNumber, dob, location };
+    const reference = `BB-AFA-${generateCode('', 12)}`;
+    const cleanMomo = String(momoPhone || phone).replace(/\D/g, '');
+    const metadata = {
+      fullName,
+      phone,
+      idNumber,
+      dob,
+      location,
+      directMomo: paymentMethod === 'paystack' && Boolean(cleanMomo),
+      momoPhone: cleanMomo,
+      momoNetwork,
+    };
     db.prepare(
       'INSERT INTO payment_intents (reference, purpose, user_id, provider, amount, metadata_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
     ).run(reference, 'afa_order', req.user.id, paymentMethod, fee, JSON.stringify(metadata), 'pending', new Date().toISOString());
@@ -735,6 +752,43 @@ app.post('/api/wallet/topup/init', requireAuth, async (req, res) => {
   }
 });
 
+// Read-only status endpoint polled by frontend while awaiting Paystack webhook confirmation
+app.get('/api/payments/status/:reference', (req, res) => {
+  const reference = String(req.params.reference || '').trim();
+  const intent = db.prepare('SELECT * FROM payment_intents WHERE reference = ?').get(reference);
+  if (!intent) return res.status(404).json({ error: 'Payment reference not found.' });
+
+  const orders = db.prepare('SELECT * FROM orders WHERE payment_reference = ? ORDER BY id ASC').all(reference);
+  res.json({
+    reference: intent.reference,
+    purpose: intent.purpose,
+    provider: intent.provider,
+    amount: Number(intent.amount),
+    status: intent.status,
+    webhookVerified: Boolean(intent.webhook_verified),
+    serverVerified: Boolean(intent.server_verified),
+    paystackStatus: intent.paystack_status || '',
+    failureReason: intent.failure_reason || '',
+    verifiedAt: intent.verified_at || '',
+    orders,
+  });
+});
+
+app.post('/api/payments/paystack/submit-otp', async (req, res) => {
+  try {
+    const { reference, otp } = req.body || {};
+    if (!reference || !otp) {
+      return res.status(400).json({ error: 'Reference and OTP are required.' });
+    }
+    const intent = db.prepare('SELECT * FROM payment_intents WHERE reference = ?').get(reference);
+    if (!intent) return res.status(404).json({ error: 'Payment reference not found.' });
+    const result = await submitPaystackChargeOtp(reference, otp);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.post('/api/payments/verify', async (req, res) => {
   try {
     const { reference } = req.body || {};
@@ -743,14 +797,34 @@ app.post('/api/payments/verify', async (req, res) => {
     const intent = db.prepare('SELECT * FROM payment_intents WHERE reference = ?').get(reference);
     if (!intent) return res.status(404).json({ error: 'Payment reference not found.' });
 
-    if (intent.status === 'completed') {
-      return res.json({ verified: true, alreadyCompleted: true });
+    const existingOrders = db.prepare('SELECT * FROM orders WHERE payment_reference = ? ORDER BY id ASC').all(reference);
+
+    if (intent.status === 'completed' && (intent.webhook_verified || intent.provider !== 'paystack')) {
+      return res.json({ verified: true, webhookVerified: Boolean(intent.webhook_verified), alreadyCompleted: true, orders: existingOrders });
+    }
+
+    if (intent.status === 'failed') {
+      return res.status(400).json({ verified: false, error: intent.failure_reason || 'Payment failed or was declined on Paystack.' });
     }
 
     if (intent.provider === 'manual_momo') {
       return res.status(400).json({
         verified: false,
-        error: 'Manual MoMo is disabled. Please pay via Paystack or Hubtel Ghana Mobile Money.',
+        error: 'Manual MoMo is disabled. Please pay via Paystack Ghana Mobile Money.',
+      });
+    }
+
+    // Do NOT trust the frontend to settle Paystack orders: require Paystack signed webhook + server verify
+    if (intent.provider === 'paystack') {
+      const check = await verifyExternalPayment('paystack', reference).catch(() => null);
+      return res.status(202).json({
+        verified: false,
+        awaitingWebhook: true,
+        status: intent.status,
+        paystackVerified: Boolean(check?.verified),
+        message: check?.verified
+          ? 'Payment seen on Paystack; waiting for signed webhook confirmation before dispatching...'
+          : 'Waiting for you to approve the Mobile Money prompt and Paystack webhook confirmation...',
       });
     }
 
@@ -759,7 +833,7 @@ app.post('/api/payments/verify', async (req, res) => {
       return res.status(400).json({ error: 'Verified payment amount is less than order total.' });
     }
 
-    const settled = await settlePaymentIntent(reference, intent.provider.toUpperCase(), { fromVerifiedWebhook: false });
+    const settled = await settlePaymentIntent(reference, intent.provider.toUpperCase(), { fromVerifiedWebhook: false, serverVerified: true });
     res.json({ verified: true, ...settled });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -769,30 +843,65 @@ app.post('/api/payments/verify', async (req, res) => {
 app.post('/api/payments/paystack/webhook', async (req, res) => {
   try {
     const gw = getGateway('paystack');
-    const secret = gw?.config?.webhookSecret || gw?.config?.secretKey || '';
+    const creds = getPaystackCredentials(gw?.config || {});
+    const secret = creds.webhookSecret || creds.secretKey || '';
     const sig = req.headers['x-paystack-signature'];
     if (!secret) {
       return res.status(401).json({ error: 'Paystack webhook secret is not configured.' });
     }
     if (!verifyPaystackWebhookSignature(req.rawBody || '', sig, secret)) {
+      logApiActivity('payment', 'paystack', '/webhook', 401, false, 'Rejected Paystack webhook: invalid x-paystack-signature');
       return res.status(401).json({ error: 'Invalid Paystack signature' });
     }
 
-    const event = req.body;
-    if (event?.event === 'charge.success' && event?.data?.reference) {
-      const ref = event.data.reference;
+    const event = req.body || {};
+    const ref = event?.data?.reference;
+
+    if (event?.event === 'charge.failed' && ref) {
+      const reason = String(event.data?.gateway_response || event.data?.message || 'Mobile Money payment failed');
+      db.prepare(
+        "UPDATE payment_intents SET status = 'failed', paystack_status = 'failed', failure_reason = ? WHERE reference = ? AND status = 'pending'"
+      ).run(reason, ref);
+      logApiActivity('payment', 'paystack', '/webhook/charge.failed', 200, false, `Payment failed for ${ref}: ${reason}`);
+      return res.json({ received: true, status: 'failed' });
+    }
+
+    if (event?.event === 'charge.success' && ref) {
       const intent = db.prepare('SELECT * FROM payment_intents WHERE reference = ?').get(ref);
       if (!intent) {
         logApiActivity('payment', 'paystack', '/webhook/charge.success', 404, false, `Unknown reference ${ref}`);
         return res.status(404).json({ error: 'Payment reference not found' });
       }
+
+      if (intent.status === 'completed') {
+        return res.json({ received: true, alreadyCompleted: true });
+      }
+
+      const webhookCurrency = String(event.data.currency || 'GHS').toUpperCase();
+      if (webhookCurrency !== (creds.currency || 'GHS')) {
+        logApiActivity('payment', 'paystack', '/webhook/charge.success', 400, false, `Currency mismatch for ${ref}: ${webhookCurrency}`);
+        return res.status(400).json({ error: 'Payment currency mismatch' });
+      }
+
       const paidAmountGhs = Number(event.data.amount || 0) / 100;
       if (paidAmountGhs + 0.01 < Number(intent.amount)) {
         logApiActivity('payment', 'paystack', '/webhook/charge.success', 400, false, `Underpayment for ${ref}: ${paidAmountGhs} < ${intent.amount}`);
         return res.status(400).json({ error: 'Payment amount mismatch' });
       }
-      const settled = await settlePaymentIntent(ref, 'PAYSTACK', { fromVerifiedWebhook: true });
-      logApiActivity('payment', 'paystack', '/webhook/charge.success', 200, true, `Verified webhook settled ${ref} & auto-dispatched to active supplier`);
+
+      // Mandatory server-side Paystack verify API call in addition to signed webhook
+      const serverCheck = await verifyExternalPayment('paystack', ref);
+      if (!serverCheck.verified || Number(serverCheck.amount) + 0.01 < Number(intent.amount) || (serverCheck.currency && serverCheck.currency !== (creds.currency || 'GHS'))) {
+        logApiActivity('payment', 'paystack', '/webhook/charge.success', 400, false, `Server-side Paystack verify failed for ${ref}`);
+        return res.status(400).json({ error: 'Server-side Paystack verification failed' });
+      }
+
+      db.prepare(
+        "UPDATE payment_intents SET webhook_verified = 1, server_verified = 1, verified_amount = ?, paystack_status = 'success', verified_at = ? WHERE id = ?"
+      ).run(Number(serverCheck.amount), new Date().toISOString(), intent.id);
+
+      const settled = await settlePaymentIntent(ref, 'PAYSTACK', { fromVerifiedWebhook: true, serverVerified: true });
+      logApiActivity('payment', 'paystack', '/webhook/charge.success', 200, true, `Signed webhook + server verify settled ${ref} & dispatched to supplier`);
       return res.json({ received: true, settled });
     }
     res.json({ received: true });
@@ -1443,7 +1552,7 @@ app.get('/api/public/store/:identifier', (req, res) => {
 app.post('/api/public/store/:identifier/checkout', async (req, res) => {
   try {
     const { identifier } = req.params;
-    const { packageId, beneficiaryPhone, buyerEmail, paymentMethod = 'paystack', callbackUrl, momoPhone = '', momoNetwork = 'MTN MoMo', directMomo = false } = req.body || {};
+    const { packageId, beneficiaryPhone, buyerEmail, paymentMethod = 'paystack', callbackUrl, momoPhone = '', momoNetwork = '', directMomo } = req.body || {};
 
     const store = db.prepare(`
       SELECT s.*, u.status as agent_status, u.store_access
@@ -1473,10 +1582,8 @@ app.post('/api/public/store/:identifier/checkout', async (req, res) => {
     }
 
     const authUser = getAuthUser(req);
-    const email = (authUser?.email || buyerEmail || '').trim();
-    if (!email && paymentMethod !== 'wallet') {
-      return res.status(400).json({ error: 'Email address is required for payment receipt.' });
-    }
+    const cleanEmailInput = (authUser?.email || buyerEmail || '').trim();
+    const email = cleanEmailInput || `momo_${phone}@bossbundle.com`;
 
     const salePrice = Number(storePkg.sale_price);
 
@@ -1517,14 +1624,18 @@ app.post('/api/public/store/:identifier/checkout', async (req, res) => {
       return res.json({ paid: true, order, walletBalance: finalBalance });
     }
 
-    const reference = `BB-STR-${generateCode('', 10)}`;
+    const reference = `BB-STR-${generateCode('', 12)}`;
+    const cleanMomoPhone = String(momoPhone || phone).replace(/\D/g, '');
+    const effectiveMomoNetwork = momoNetwork || storePkg.network || 'MTN';
+    const isDirectMomo = paymentMethod === 'paystack' ? directMomo !== false && Boolean(cleanMomoPhone) : false;
     const metadata = {
       buyerEmail: email,
       storeId: store.id,
       agentId: store.agent_id,
-      directMomo: Boolean(directMomo && momoPhone),
-      momoPhone: momoPhone ? String(momoPhone).replace(/\D/g, '') : '',
-      momoNetwork,
+      directMomo: isDirectMomo,
+      momoPhone: cleanMomoPhone,
+      momoNetwork: effectiveMomoNetwork,
+      momoProvider: mapGhanaMomoProvider(effectiveMomoNetwork, cleanMomoPhone),
       description: `${store.store_name}: ${storePkg.network} ${storePkg.label}`,
       items: [{ packageId: storePkg.id, beneficiaryPhone: phone, salePrice }],
     };
@@ -2046,11 +2157,30 @@ app.get('/api/admin/integrations', requireRole('super_admin'), (_req, res) => {
   const gateways = db
     .prepare("SELECT * FROM payment_gateways WHERE provider != 'manual_momo' ORDER BY id ASC")
     .all()
-    .map((g) => ({
-      ...g,
-      enabled: Boolean(g.enabled),
-      config: JSON.parse(g.config_json || '{}'),
-    }));
+    .map((g) => {
+      const cfg = JSON.parse(g.config_json || '{}');
+      if (g.provider === 'paystack') {
+        const creds = getPaystackCredentials(cfg);
+        return {
+          ...g,
+          enabled: Boolean(g.enabled || creds.secretKey),
+          mode: creds.secretKey.startsWith('sk_live_') ? 'live' : creds.secretKey ? 'test' : g.mode,
+          envConfigured: creds.envConfigured,
+          config: {
+            ...cfg,
+            publicKey: creds.publicKey,
+            secretKey: creds.envConfigured ? `${creds.secretKey.slice(0, 10)}••••••••` : creds.secretKey,
+            webhookSecret: process.env.PAYSTACK_WEBHOOK_SECRET ? '•••••••• (from Render env)' : cfg.webhookSecret || '',
+            currency: creds.currency,
+          },
+        };
+      }
+      return {
+        ...g,
+        enabled: Boolean(g.enabled),
+        config: cfg,
+      };
+    });
   const suppliers = db.prepare('SELECT * FROM supplier_apis ORDER BY id ASC').all().map((s) => ({
     ...s,
     enabled: Boolean(s.enabled),
@@ -2068,7 +2198,15 @@ app.put('/api/admin/integrations/gateway/:provider', requireRole('super_admin'),
   if (!existing) return res.status(404).json({ error: 'Payment gateway not found' });
 
   const { enabled, mode, config } = req.body || {};
-  const mergedConfig = { ...JSON.parse(existing.config_json || '{}'), ...(config || {}) };
+  const existingCfg = JSON.parse(existing.config_json || '{}');
+  const nextCfg = { ...(config || {}) };
+  // Never overwrite real secret with masked env placeholder
+  for (const key of ['secretKey', 'webhookSecret']) {
+    if (typeof nextCfg[key] === 'string' && nextCfg[key].includes('••••')) {
+      nextCfg[key] = existingCfg[key] || '';
+    }
+  }
+  const mergedConfig = { ...existingCfg, ...nextCfg };
 
   db.prepare('UPDATE payment_gateways SET enabled = ?, mode = ?, config_json = ?, updated_at = ? WHERE provider = ?').run(
     enabled !== undefined ? (enabled ? 1 : 0) : existing.enabled,

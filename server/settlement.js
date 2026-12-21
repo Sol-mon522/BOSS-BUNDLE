@@ -55,18 +55,30 @@ export async function refundOrderAutomatically(
   let creditedToWallet = false;
 
   if (order.payment_method === 'paystack' && order.payment_reference) {
-    const ps = await refundPaystackTransaction(order.payment_reference, order.sale_price);
+    const ps = await refundPaystackTransaction(
+      order.payment_reference,
+      order.sale_price,
+      reason || `Refund for undelivered order ${order.order_code}`
+    );
     if (ps.ok) {
       refundMethod = ps.mode === 'sandbox' ? 'paystack_sandbox' : 'paystack';
       refundRef = ps.refundReference || order.payment_reference;
-    } else if (order.user_id) {
-      // Fallback to wallet if Paystack refund API rejects so customer still receives refund
-      refundMethod = 'wallet_fallback';
-      creditedToWallet = true;
     } else {
-      // Revert lock if neither Paystack nor wallet could complete
-      db.prepare('UPDATE orders SET refunded = 0 WHERE id = ?').run(order.id);
-      return { ok: false, reason: ps.error || 'Paystack refund failed' };
+      createAdminNotification(
+        'refund_error',
+        'Paystack Auto-Refund Failed',
+        `Could not auto-refund ${order.order_code} via Paystack (${ps.error}). ${order.user_id ? 'Credited customer wallet fallback instead.' : 'Please issue Paystack refund manually.'}`,
+        order.order_code
+      );
+      if (order.user_id) {
+        // Fallback to wallet if Paystack refund API rejects so customer still receives refund
+        refundMethod = 'wallet_fallback';
+        creditedToWallet = true;
+      } else {
+        // Revert lock if neither Paystack nor wallet could complete
+        db.prepare('UPDATE orders SET refunded = 0 WHERE id = ?').run(order.id);
+        return { ok: false, reason: ps.error || 'Paystack refund failed' };
+      }
     }
   } else if (order.user_id) {
     creditedToWallet = true;
@@ -106,10 +118,11 @@ export async function refundOrderAutomatically(
     });
   }
 
+  const methodLabel = refundMethod === 'paystack' ? 'Paystack' : refundMethod;
   const notice =
     finalStatus === 'Refunded'
-      ? `Your order (${order.order_code}) was not approved within 24 hours and has been automatically refunded (${refundMethod}).`
-      : order.customer_notice || reason;
+      ? `Your order (${order.order_code}) was not approved within 24 hours and has been automatically refunded via ${methodLabel}.`
+      : `Order (${order.order_code}) could not be delivered and has been refunded via ${methodLabel}.`;
 
   db.prepare(
     `UPDATE orders SET
@@ -382,18 +395,26 @@ export async function settlePaymentIntent(reference, sourceLabel = 'PAYSTACK', o
   if (!intent) throw new Error('Payment intent not found');
 
   if (intent.status === 'completed') {
-    return { alreadyCompleted: true, intent };
+    const existingOrders = db.prepare('SELECT * FROM orders WHERE payment_reference = ? ORDER BY id ASC').all(reference);
+    return { alreadyCompleted: true, intent, orders: existingOrders };
   }
 
-  // Atomically claim processing lock so concurrent webhook + redirect verify cannot double-settle
+  const { fromVerifiedWebhook = false, serverVerified = false } = options;
+
+  // Strictly refuse settling Paystack payments unless BOTH webhook signature and server verify passed
+  if (intent.provider === 'paystack' && (!fromVerifiedWebhook || !serverVerified || !intent.webhook_verified || !intent.server_verified)) {
+    throw new Error('Paystack payment requires both a verified Paystack webhook signature and server-side verification.');
+  }
+
+  // Atomically claim processing lock so concurrent retries cannot double-credit or double-deliver
   const lock = db
     .prepare("UPDATE payment_intents SET status = 'processing' WHERE id = ? AND status = 'pending'")
     .run(intent.id);
   if (lock.changes === 0) {
-    return { alreadyCompleted: true, intent };
+    const existingOrders = db.prepare('SELECT * FROM orders WHERE payment_reference = ? ORDER BY id ASC').all(reference);
+    return { alreadyCompleted: true, intent, orders: existingOrders };
   }
 
-  const { fromVerifiedWebhook = false } = options;
   const meta = JSON.parse(intent.metadata_json || '{}');
 
   if (intent.purpose === 'wallet_topup') {
@@ -413,11 +434,18 @@ export async function settlePaymentIntent(reference, sourceLabel = 'PAYSTACK', o
       reference,
       description: `Wallet funded via ${sourceLabel}`,
     });
-    db.prepare("UPDATE payment_intents SET status = 'completed' WHERE id = ?").run(intent.id);
-    return { alreadyCompleted: false, purpose: 'wallet_topup', walletBalance: after };
+    const out = { alreadyCompleted: false, purpose: 'wallet_topup', walletBalance: after };
+    db.prepare("UPDATE payment_intents SET status = 'completed', result_json = ? WHERE id = ?").run(JSON.stringify(out), intent.id);
+    return out;
   }
 
   if (intent.purpose === 'bundle_checkout') {
+    const alreadyDispatchedOrders = db.prepare('SELECT * FROM orders WHERE payment_reference = ? ORDER BY id ASC').all(reference);
+    if (alreadyDispatchedOrders.length > 0) {
+      db.prepare("UPDATE payment_intents SET status = 'completed' WHERE id = ?").run(intent.id);
+      return { alreadyCompleted: true, purpose: 'bundle_checkout', orders: alreadyDispatchedOrders };
+    }
+
     const items = meta.items || [];
     const createdOrders = [];
     for (const item of items) {
@@ -455,8 +483,9 @@ export async function settlePaymentIntent(reference, sourceLabel = 'PAYSTACK', o
         });
       }
     }
-    db.prepare("UPDATE payment_intents SET status = 'completed' WHERE id = ?").run(intent.id);
-    return { alreadyCompleted: false, purpose: 'bundle_checkout', orders: createdOrders };
+    const out = { alreadyCompleted: false, purpose: 'bundle_checkout', orders: createdOrders };
+    db.prepare("UPDATE payment_intents SET status = 'completed', result_json = ? WHERE id = ?").run(JSON.stringify(out), intent.id);
+    return out;
   }
 
   if (intent.purpose === 'afa_order') {
@@ -493,8 +522,9 @@ export async function settlePaymentIntent(reference, sourceLabel = 'PAYSTACK', o
       reference,
       description: `MTN AFA Registration for ${meta.fullName}`,
     });
-    db.prepare("UPDATE payment_intents SET status = 'completed' WHERE id = ?").run(intent.id);
-    return { alreadyCompleted: false, purpose: 'afa_order', orderCode };
+    const out = { alreadyCompleted: false, purpose: 'afa_order', orderCode };
+    db.prepare("UPDATE payment_intents SET status = 'completed', result_json = ? WHERE id = ?").run(JSON.stringify(out), intent.id);
+    return out;
   }
 
   db.prepare("UPDATE payment_intents SET status = 'completed' WHERE id = ?").run(intent.id);
