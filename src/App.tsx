@@ -140,16 +140,19 @@ export function App() {
     const params = new URLSearchParams(window.location.search);
     const paymentRef = params.get('payment_ref') || params.get('reference') || params.get('trxref');
     if (paymentRef) {
-      api('/api/payments/verify', {
-        method: 'POST',
-        body: JSON.stringify({ reference: paymentRef }),
-      })
-        .then(() => {
-          notify('Payment verified and processed!');
+      api<any>(`/api/payments/status/${encodeURIComponent(paymentRef)}`)
+        .then((st) => {
+          if (st.status === 'completed' && st.webhookVerified) {
+            notify('Payment confirmed via Paystack and order processed!');
+          } else if (st.status === 'failed') {
+            notify(st.failureReason || 'Payment failed or was declined.', true);
+          } else {
+            notify(`Payment ${paymentRef} is awaiting Paystack webhook confirmation...`);
+          }
           window.history.replaceState({}, '', window.location.pathname);
           refreshUserAndData();
         })
-        .catch((err) => notify(err.message, true));
+        .catch(() => {});
     }
 
     refreshUserAndData();
