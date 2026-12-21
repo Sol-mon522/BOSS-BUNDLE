@@ -57,12 +57,7 @@ export interface PaymentGatewayPublic {
   mode: string;
   publicKey?: string;
   hasLiveKeys?: boolean;
-  manualDetails?: {
-    network: string;
-    number: string;
-    accountName: string;
-    instructions: string;
-  } | null;
+  supportsDirectMomo?: boolean;
 }
 
 export interface PublicConfig {
@@ -71,6 +66,11 @@ export interface PublicConfig {
   maturityGoal: number;
   communityWhatsappUrl: string;
   supportPhone: string;
+  momoSettings?: {
+    network: string;
+    number: string;
+    accountName: string;
+  };
   paymentGateways: PaymentGatewayPublic[];
 }
 
