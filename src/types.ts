@@ -45,9 +45,15 @@ export interface Order {
   agent_profit: number;
   payment_method: string;
   payment_reference?: string;
-  status: 'Pending' | 'Processing' | 'Delivered' | 'Failed';
+  status: 'Pending' | 'Processing' | 'Awaiting approval' | 'Delivered' | 'Failed' | 'Refunded';
   fulfillment_source?: string;
   fulfillment_response?: string;
+  customer_notice?: string;
+  retry_count?: number;
+  last_retry_at?: string;
+  next_retry_at?: string;
+  refund_method?: string;
+  refund_reference?: string;
   created_at: string;
 }
 
