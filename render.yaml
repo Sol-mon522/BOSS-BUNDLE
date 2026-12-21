@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: boss-bundle
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: BOSS_BUNDLE_SECRET
+        generateValue: true

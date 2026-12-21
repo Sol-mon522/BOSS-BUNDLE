@@ -1,0 +1,6 @@
+node_modules/
+dist/
+boss_bundle.db
+boss_bundle.db-wal
+boss_bundle.db-shm
+.env
