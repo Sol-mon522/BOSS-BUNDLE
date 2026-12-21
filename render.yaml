@@ -10,3 +10,9 @@ services:
         value: "24"
       - key: BOSS_BUNDLE_SECRET
         generateValue: true
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYSTACK_PUBLIC_KEY
+        sync: false
+      - key: PAYSTACK_WEBHOOK_SECRET
+        sync: false
