@@ -15,6 +15,7 @@ import {
   dispatchOrderToSupplier,
   buildSupplierAuthHeaders,
   joinSupplierUrl,
+  resolveSupplierOrderRequest,
 } from './services/integrations.js';
 import { recordTransaction, createAndDispatchOrder, settlePaymentIntent } from './settlement.js';
 
@@ -2087,6 +2088,74 @@ app.post('/api/admin/integrations/supplier/:id/test', requireRole('super_admin')
     );
     logApiActivity('supplier', s.name, s.base_url, 0, false, msg);
     res.json({ ok: false, message: msg });
+  }
+});
+
+app.post('/api/admin/integrations/supplier/:id/test-order', requireRole('super_admin'), async (req, res) => {
+  const saved = db.prepare('SELECT * FROM supplier_apis WHERE id = ?').get(req.params.id);
+  if (!saved) return res.status(404).json({ error: 'Supplier API not found' });
+
+  const b = req.body || {};
+  const s = {
+    ...saved,
+    base_url: b.baseUrl !== undefined ? String(b.baseUrl).trim() : saved.base_url,
+    auth_type: b.authType ?? saved.auth_type,
+    auth_header_name: b.authHeaderName ?? saved.auth_header_name,
+    api_key: b.apiKey ?? saved.api_key,
+    api_secret: b.apiSecret ?? saved.api_secret,
+    endpoint_path: b.endpointPath ?? saved.endpoint_path,
+    http_method: b.httpMethod ?? saved.http_method,
+    payload_template: b.payloadTemplate ?? saved.payload_template,
+    network_map_json: b.networkMap ? JSON.stringify(b.networkMap) : saved.network_map_json,
+  };
+
+  if (!s.base_url) return res.status(400).json({ ok: false, message: 'Enter a Base URL first.' });
+
+  const volumeGb = Number(b.volumeGb || 1);
+  const sampleOrder = {
+    network: b.network || 'MTN',
+    volume_gb: volumeGb,
+    package_label: `${volumeGb}GB`,
+    beneficiary_phone: String(b.beneficiaryPhone || '0590000000'),
+    order_code: `TEST-${generateCode('', 8)}`,
+  };
+
+  const { method, fullUrl, headers, bodyStr } = resolveSupplierOrderRequest(s, sampleOrder);
+
+  try {
+    const r = await fetch(fullUrl, {
+      method,
+      headers,
+      body: method === 'GET' ? undefined : bodyStr,
+    });
+    const responseBody = await r.text();
+    const statusText = `Order Endpoint (${method} ${fullUrl}) -> HTTP ${r.status} (${r.ok ? 'Accepted' : 'Rejected'})`;
+
+    db.prepare('UPDATE supplier_apis SET last_test_status = ?, last_test_at = ? WHERE id = ?').run(
+      statusText,
+      new Date().toISOString(),
+      saved.id
+    );
+    logApiActivity('supplier', s.name, `${method} ${fullUrl}`, r.status, r.ok, responseBody.slice(0, 220) || statusText);
+
+    res.json({
+      ok: r.ok,
+      status: r.status,
+      method,
+      url: fullUrl,
+      sentBody: method === 'GET' ? null : bodyStr,
+      responseBody: responseBody.slice(0, 1000),
+      message: statusText,
+    });
+  } catch (err) {
+    const msg = `Order endpoint request failed (${method} ${fullUrl}): ${err.message}`;
+    db.prepare('UPDATE supplier_apis SET last_test_status = ?, last_test_at = ? WHERE id = ?').run(
+      msg,
+      new Date().toISOString(),
+      saved.id
+    );
+    logApiActivity('supplier', s.name, `${method} ${fullUrl}`, 0, false, msg);
+    res.json({ ok: false, status: 0, method, url: fullUrl, sentBody: bodyStr, responseBody: '', message: msg });
   }
 });
 
