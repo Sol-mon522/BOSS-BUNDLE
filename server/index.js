@@ -122,6 +122,11 @@ app.get('/api/public/config', (_req, res) => {
     maturityGoal: Number(settings.withdrawal_maturity_goal || 100),
     communityWhatsappUrl: settings.community_whatsapp_url || 'https://chat.whatsapp.com/',
     supportPhone: settings.support_phone || '',
+    momoSettings: {
+      network: settings.momo_network || 'MTN MoMo',
+      number: settings.momo_number || '',
+      accountName: settings.momo_account_name || '',
+    },
     paymentGateways: getEnabledGatewaysPublic(),
   });
 });
@@ -368,7 +373,7 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
         error: 'Super Admin accounts manage and monetize BOSS_BUNDLE and do not purchase data bundles.',
       });
     }
-    const { items, paymentMethod = 'wallet', callbackUrl } = req.body || {};
+    const { items, paymentMethod = 'wallet', callbackUrl, momoPhone = '', momoNetwork = 'MTN MoMo', directMomo = false } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'At least one bundle item is required.' });
     }
@@ -443,10 +448,14 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
       return res.json({ paid: true, orders: createdOrders, walletBalance: runningBalance });
     }
 
-    // External payment gateway checkout
+    // External payment gateway checkout (Paystack / Hubtel Ghana MoMo)
     const reference = `BB-ORD-${generateCode('', 10)}`;
     const metadata = {
       buyerEmail: req.user.email,
+      directMomo: Boolean(directMomo && momoPhone),
+      momoPhone: momoPhone ? String(momoPhone).replace(/\D/g, '') : '',
+      momoNetwork,
+      description: `BOSS_BUNDLE order (${resolvedItems.length} item)`,
       items: resolvedItems.map((i) => ({
         packageId: i.packageId,
         beneficiaryPhone: i.beneficiaryPhone,
@@ -464,6 +473,7 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
       amount: totalCost,
       reference,
       callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/?payment_ref=${reference}`,
+      webhookUrl: `${req.protocol}://${req.get('host')}/api/payments/${paymentMethod}/webhook`,
       metadata,
     });
 
@@ -707,6 +717,7 @@ app.post('/api/wallet/topup/init', requireAuth, async (req, res) => {
       amount: numAmount,
       reference,
       callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/?payment_ref=${reference}`,
+      webhookUrl: `${req.protocol}://${req.get('host')}/api/payments/${provider}/webhook`,
       metadata: { purpose: 'wallet_topup', userId: req.user.id },
     });
 
@@ -729,15 +740,18 @@ app.post('/api/payments/verify', async (req, res) => {
     }
 
     if (intent.provider === 'manual_momo') {
-      return res.json({
+      return res.status(400).json({
         verified: false,
-        pendingApproval: true,
-        message: 'Manual MoMo payment recorded and awaiting Super Admin confirmation.',
+        error: 'Manual MoMo is disabled. Please pay via Paystack or Hubtel Ghana Mobile Money.',
       });
     }
 
-    await verifyExternalPayment(intent.provider, reference);
-    const settled = await settlePaymentIntent(reference, intent.provider.toUpperCase());
+    const verification = await verifyExternalPayment(intent.provider, reference);
+    if (verification.amount !== undefined && Number(verification.amount) + 0.01 < Number(intent.amount)) {
+      return res.status(400).json({ error: 'Verified payment amount is less than order total.' });
+    }
+
+    const settled = await settlePaymentIntent(reference, intent.provider.toUpperCase(), { fromVerifiedWebhook: false });
     res.json({ verified: true, ...settled });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -749,17 +763,67 @@ app.post('/api/payments/paystack/webhook', async (req, res) => {
     const gw = getGateway('paystack');
     const secret = gw?.config?.webhookSecret || gw?.config?.secretKey || '';
     const sig = req.headers['x-paystack-signature'];
-    if (secret && !verifyPaystackWebhookSignature(req.rawBody || '', sig, secret)) {
+    if (!secret) {
+      return res.status(401).json({ error: 'Paystack webhook secret is not configured.' });
+    }
+    if (!verifyPaystackWebhookSignature(req.rawBody || '', sig, secret)) {
       return res.status(401).json({ error: 'Invalid Paystack signature' });
     }
+
     const event = req.body;
     if (event?.event === 'charge.success' && event?.data?.reference) {
-      await settlePaymentIntent(event.data.reference, 'PAYSTACK');
-      logApiActivity('payment', 'paystack', '/webhook/charge.success', 200, true, `Settled ${event.data.reference}`);
+      const ref = event.data.reference;
+      const intent = db.prepare('SELECT * FROM payment_intents WHERE reference = ?').get(ref);
+      if (!intent) {
+        logApiActivity('payment', 'paystack', '/webhook/charge.success', 404, false, `Unknown reference ${ref}`);
+        return res.status(404).json({ error: 'Payment reference not found' });
+      }
+      const paidAmountGhs = Number(event.data.amount || 0) / 100;
+      if (paidAmountGhs + 0.01 < Number(intent.amount)) {
+        logApiActivity('payment', 'paystack', '/webhook/charge.success', 400, false, `Underpayment for ${ref}: ${paidAmountGhs} < ${intent.amount}`);
+        return res.status(400).json({ error: 'Payment amount mismatch' });
+      }
+      const settled = await settlePaymentIntent(ref, 'PAYSTACK', { fromVerifiedWebhook: true });
+      logApiActivity('payment', 'paystack', '/webhook/charge.success', 200, true, `Verified webhook settled ${ref} & auto-dispatched to active supplier`);
+      return res.json({ received: true, settled });
     }
     res.json({ received: true });
   } catch (err) {
     logApiActivity('payment', 'paystack', '/webhook', 500, false, err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/payments/hubtel/webhook', async (req, res) => {
+  try {
+    const gw = getGateway('hubtel');
+    const webhookSecret = gw?.config?.webhookSecret || '';
+    if (webhookSecret && req.headers['x-hubtel-secret'] !== webhookSecret && req.query.secret !== webhookSecret) {
+      return res.status(401).json({ error: 'Invalid Hubtel webhook secret' });
+    }
+
+    const body = req.body || {};
+    const data = body.Data || body.data || body;
+    const ref = data.ClientReference || data.clientReference;
+    const statusStr = String(data.Status || body.Status || '').toLowerCase();
+    const responseCode = String(body.ResponseCode || body.responseCode || data.ResponseCode || '');
+
+    if (ref && (statusStr === 'success' || statusStr === 'paid' || responseCode === '0000')) {
+      const intent = db.prepare('SELECT * FROM payment_intents WHERE reference = ?').get(ref);
+      if (!intent) {
+        return res.status(404).json({ error: 'Payment reference not found' });
+      }
+      const paidAmount = Number(data.Amount ?? data.amount ?? intent.amount);
+      if (paidAmount + 0.01 < Number(intent.amount)) {
+        return res.status(400).json({ error: 'Payment amount mismatch' });
+      }
+      const settled = await settlePaymentIntent(ref, 'HUBTEL', { fromVerifiedWebhook: true });
+      logApiActivity('payment', 'hubtel', '/webhook', 200, true, `Verified Hubtel webhook settled ${ref} & auto-dispatched to active supplier`);
+      return res.json({ received: true, settled });
+    }
+    res.json({ received: true });
+  } catch (err) {
+    logApiActivity('payment', 'hubtel', '/webhook', 500, false, err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -1371,7 +1435,7 @@ app.get('/api/public/store/:identifier', (req, res) => {
 app.post('/api/public/store/:identifier/checkout', async (req, res) => {
   try {
     const { identifier } = req.params;
-    const { packageId, beneficiaryPhone, buyerEmail, paymentMethod = 'paystack', callbackUrl } = req.body || {};
+    const { packageId, beneficiaryPhone, buyerEmail, paymentMethod = 'paystack', callbackUrl, momoPhone = '', momoNetwork = 'MTN MoMo', directMomo = false } = req.body || {};
 
     const store = db.prepare(`
       SELECT s.*, u.status as agent_status, u.store_access
@@ -1450,6 +1514,10 @@ app.post('/api/public/store/:identifier/checkout', async (req, res) => {
       buyerEmail: email,
       storeId: store.id,
       agentId: store.agent_id,
+      directMomo: Boolean(directMomo && momoPhone),
+      momoPhone: momoPhone ? String(momoPhone).replace(/\D/g, '') : '',
+      momoNetwork,
+      description: `${store.store_name}: ${storePkg.network} ${storePkg.label}`,
       items: [{ packageId: storePkg.id, beneficiaryPhone: phone, salePrice }],
     };
 
@@ -1463,6 +1531,7 @@ app.post('/api/public/store/:identifier/checkout', async (req, res) => {
       amount: salePrice,
       reference,
       callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/store/${store.slug}?payment_ref=${reference}`,
+      webhookUrl: `${req.protocol}://${req.get('host')}/api/payments/${paymentMethod}/webhook`,
       metadata,
     });
 
@@ -1875,11 +1944,14 @@ app.post('/api/admin/manual-payments/:reference/approve', requireRole('super_adm
 // SUPER ADMIN INTEGRATIONS & SETTINGS HUB
 // ==========================================
 app.get('/api/admin/integrations', requireRole('super_admin'), (_req, res) => {
-  const gateways = db.prepare('SELECT * FROM payment_gateways ORDER BY id ASC').all().map((g) => ({
-    ...g,
-    enabled: Boolean(g.enabled),
-    config: JSON.parse(g.config_json || '{}'),
-  }));
+  const gateways = db
+    .prepare("SELECT * FROM payment_gateways WHERE provider != 'manual_momo' ORDER BY id ASC")
+    .all()
+    .map((g) => ({
+      ...g,
+      enabled: Boolean(g.enabled),
+      config: JSON.parse(g.config_json || '{}'),
+    }));
   const suppliers = db.prepare('SELECT * FROM supplier_apis ORDER BY id ASC').all().map((s) => ({
     ...s,
     enabled: Boolean(s.enabled),

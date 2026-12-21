@@ -80,6 +80,7 @@ export async function createAndDispatchOrder({
   basePrice,
   paymentMethod,
   paymentReference = '',
+  fromVerifiedWebhook = false,
 }) {
   const now = new Date().toISOString();
   const orderCode = `OI-${generateCode('', 12)}`;
@@ -117,7 +118,7 @@ export async function createAndDispatchOrder({
   );
 
   const created = db.prepare('SELECT * FROM orders WHERE order_code = ?').get(orderCode);
-  const dispatchResult = await dispatchOrderToSupplier(created);
+  const dispatchResult = await dispatchOrderToSupplier(created, { fromVerifiedWebhook });
 
   db.prepare(
     'UPDATE orders SET status = ?, fulfillment_source = ?, fulfillment_response = ?, updated_at = ? WHERE id = ?'
@@ -139,7 +140,7 @@ export async function createAndDispatchOrder({
 /**
  * Settle a verified payment intent (idempotent).
  */
-export async function settlePaymentIntent(reference, sourceLabel = 'PAYSTACK') {
+export async function settlePaymentIntent(reference, sourceLabel = 'PAYSTACK', options = {}) {
   const intent = db.prepare('SELECT * FROM payment_intents WHERE reference = ?').get(reference);
   if (!intent) throw new Error('Payment intent not found');
 
@@ -147,6 +148,15 @@ export async function settlePaymentIntent(reference, sourceLabel = 'PAYSTACK') {
     return { alreadyCompleted: true, intent };
   }
 
+  // Atomically claim processing lock so concurrent webhook + redirect verify cannot double-settle
+  const lock = db
+    .prepare("UPDATE payment_intents SET status = 'processing' WHERE id = ? AND status = 'pending'")
+    .run(intent.id);
+  if (lock.changes === 0) {
+    return { alreadyCompleted: true, intent };
+  }
+
+  const { fromVerifiedWebhook = false } = options;
   const meta = JSON.parse(intent.metadata_json || '{}');
 
   if (intent.purpose === 'wallet_topup') {
@@ -187,6 +197,7 @@ export async function settlePaymentIntent(reference, sourceLabel = 'PAYSTACK') {
         basePrice: Number(pkg.base_price),
         paymentMethod: intent.provider,
         paymentReference: reference,
+        fromVerifiedWebhook,
       });
       createdOrders.push(order);
 

@@ -295,13 +295,16 @@ function seedInitialData() {
     withdrawal_fee_pct: '2.0',
     agent_upgrade_fee: '0.00',
     auto_grant_agent_store: 'false',
-    fulfillment_mode: 'sandbox',
+    fulfillment_mode: 'auto',
     require_store_approval: 'false',
     auto_approve_agent_upgrades: 'false',
     max_agent_markup_pct: '100',
     referral_bonus_amount: '5.00',
     community_whatsapp_url: 'https://chat.whatsapp.com/',
-    support_phone: '0200000000',
+    support_phone: '',
+    momo_network: 'MTN MoMo',
+    momo_number: '',
+    momo_account_name: '',
   };
   const upsertSetting = db.prepare(
     'INSERT OR IGNORE INTO platform_settings (key, value) VALUES (?, ?)'
@@ -310,11 +313,11 @@ function seedInitialData() {
     upsertSetting.run(k, v);
   }
 
-  // 3. Seed payment gateways (Paystack enabled in sandbox mode by default so checkout works out of the box)
+  // 3. Seed payment gateways (Automatic Ghana MoMo via Paystack / Hubtel)
   const gatewayDefaults = [
     {
       provider: 'paystack',
-      display_name: 'Paystack',
+      display_name: 'Paystack (Ghana MoMo & Card)',
       enabled: 1,
       mode: 'sandbox',
       config: {
@@ -322,6 +325,18 @@ function seedInitialData() {
         secretKey: process.env.PAYSTACK_SECRET_KEY || '',
         webhookSecret: process.env.PAYSTACK_WEBHOOK_SECRET || '',
         currency: 'GHS',
+      },
+    },
+    {
+      provider: 'hubtel',
+      display_name: 'Hubtel (Ghana Mobile Money)',
+      enabled: 0,
+      mode: 'sandbox',
+      config: {
+        clientId: process.env.HUBTEL_CLIENT_ID || '',
+        clientSecret: process.env.HUBTEL_CLIENT_SECRET || '',
+        merchantAccountNumber: process.env.HUBTEL_MERCHANT_ACCOUNT || '',
+        webhookSecret: process.env.HUBTEL_WEBHOOK_SECRET || '',
       },
     },
     {
@@ -334,29 +349,6 @@ function seedInitialData() {
         secretKey: '',
         encryptionKey: '',
         currency: 'GHS',
-      },
-    },
-    {
-      provider: 'hubtel',
-      display_name: 'Hubtel / Direct MoMo API',
-      enabled: 0,
-      mode: 'sandbox',
-      config: {
-        clientId: '',
-        clientSecret: '',
-        merchantAccountNumber: '',
-      },
-    },
-    {
-      provider: 'manual_momo',
-      display_name: 'Manual Mobile Money',
-      enabled: 1,
-      mode: 'live',
-      config: {
-        network: 'MTN MoMo',
-        number: '0550000000',
-        accountName: 'BOSS_BUNDLE ENTERPRISE',
-        instructions: 'Send exact amount and use your Payment Reference as MoMo reference.',
       },
     },
     {
@@ -379,6 +371,11 @@ function seedInitialData() {
   for (const gw of gatewayDefaults) {
     insertGw.run(gw.provider, gw.display_name, gw.enabled, gw.mode, JSON.stringify(gw.config), now);
   }
+
+  // Retire legacy manual_momo gateway in favor of automatic Paystack / Hubtel confirmation
+  db.prepare("UPDATE payment_gateways SET enabled = 0 WHERE provider = 'manual_momo'").run();
+  db.prepare("UPDATE payment_gateways SET display_name = 'Paystack (Ghana MoMo & Card)' WHERE provider = 'paystack'").run();
+  db.prepare("UPDATE payment_gateways SET display_name = 'Hubtel (Ghana Mobile Money)' WHERE provider = 'hubtel'").run();
 
   // 4. Seed default supplier API template if none
   const supplierCount = db.prepare('SELECT COUNT(*) as c FROM supplier_apis').get().c;
