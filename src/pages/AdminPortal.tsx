@@ -16,6 +16,9 @@ import {
   LogOut,
   ExternalLink,
   Copy,
+  AlertTriangle,
+  Bell,
+  RotateCcw,
 } from 'lucide-react';
 import { api, formatDateTime, formatGHS, setToken } from '../lib/api';
 import { User } from '../types';
@@ -26,6 +29,7 @@ type AdminTab =
   | 'stores'
   | 'packages'
   | 'orders'
+  | 'pending_failed'
   | 'withdrawals'
   | 'integrations';
 
@@ -55,6 +59,10 @@ export const AdminPortal: React.FC<{
   const [withdrawals, setWithdrawals] = useState<any[]>([]);
   const [complaints, setComplaints] = useState<any[]>([]);
   const [integrations, setIntegrations] = useState<any>(null);
+  const [notifications, setNotifications] = useState<any[]>([]);
+  const [retryingOrderId, setRetryingOrderId] = useState<number | null>(null);
+  const [refundingOrderId, setRefundingOrderId] = useState<number | null>(null);
+  const [runningRetryQueue, setRunningRetryQueue] = useState(false);
 
   const [newPkg, setNewPkg] = useState({ network: 'MTN', volumeGb: '', supplierCost: '', basePrice: '', nonAgentPrice: '' });
   const [walletTarget, setWalletTarget] = useState<any>(null);
@@ -94,7 +102,7 @@ export const AdminPortal: React.FC<{
 
   async function loadAll() {
     if (!currentUser || currentUser.role !== 'super_admin') return;
-    const [ov, us, up, st, pk, or, afa, mp, wd, cp, ig] = await Promise.all([
+    const [ov, us, up, st, pk, or, afa, mp, wd, cp, ig, nf] = await Promise.all([
       api('/api/admin/overview'),
       api<any>('/api/admin/users'),
       api<any>('/api/admin/role-upgrades'),
@@ -106,6 +114,7 @@ export const AdminPortal: React.FC<{
       api<any>('/api/admin/withdrawals'),
       api<any>('/api/admin/complaints'),
       api('/api/admin/integrations'),
+      api<any>('/api/admin/notifications').catch(() => ({ notifications: [] })),
     ]);
     setOverview(ov);
     setUsers(us.users);
@@ -113,6 +122,7 @@ export const AdminPortal: React.FC<{
     setStores(st.stores);
     setPackages(pk.packages);
     setOrders(or.orders);
+    setNotifications(nf?.notifications || ov?.notifications || []);
     setAfaOrders(afa.orders);
     setManualPayments(mp.intents);
     setWithdrawals(wd.withdrawals);
@@ -429,15 +439,77 @@ export const AdminPortal: React.FC<{
     }
   }
 
-  const navItems: { id: AdminTab; label: string; icon: any }[] = [
+  const navItems: { id: AdminTab; label: string; icon: any; badge?: number }[] = [
     { id: 'overview', label: 'Monetization & Overview', icon: Shield },
     { id: 'users', label: 'Users & Agent Access', icon: Users },
     { id: 'stores', label: 'Agent Stores Control', icon: Store },
     { id: 'packages', label: 'Bundles & Margins', icon: Package },
     { id: 'orders', label: 'Orders & Fulfillment', icon: ShoppingCart },
+    {
+      id: 'pending_failed',
+      label: 'Pending / Failed Orders',
+      icon: AlertTriangle,
+      badge: orders.filter((o) => ['Awaiting approval', 'Pending', 'Failed'].includes(o.status)).length,
+    },
     { id: 'withdrawals', label: 'Withdrawals & Tickets', icon: Wallet },
     { id: 'integrations', label: 'Payment & API Hub', icon: Plug },
   ];
+
+  const attentionOrders = orders.filter((o) =>
+    ['Awaiting approval', 'Pending', 'Failed', 'Refunded'].includes(o.status)
+  );
+  const unreadNotifications = (notifications.length ? notifications : overview?.notifications || []).filter(
+    (n: any) => !n.is_read
+  );
+
+  async function handleRetryOrder(orderId: number, orderCode: string) {
+    setRetryingOrderId(orderId);
+    try {
+      const res = await api(`/api/admin/orders/${orderId}/retry`, { method: 'POST' });
+      notify(`Order ${orderCode}: ${res.status} — ${res.response || 'Completed'}`);
+      loadAll();
+    } catch (err: any) {
+      notify(err.message, true);
+      loadAll();
+    } finally {
+      setRetryingOrderId(null);
+    }
+  }
+
+  async function handleRefundOrder(orderId: number, orderCode: string) {
+    setRefundingOrderId(orderId);
+    try {
+      const res = await api(`/api/admin/orders/${orderId}/refund`, { method: 'POST' });
+      notify(`Order ${orderCode} marked Refunded via ${res.refundMethod || res.method || 'refund'} (${res.refundReference || res.reference || 'done'}).`);
+      loadAll();
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setRefundingOrderId(null);
+    }
+  }
+
+  async function handleRunRetryQueue() {
+    setRunningRetryQueue(true);
+    try {
+      const res = await api('/api/admin/orders/process-awaiting', { method: 'POST' });
+      notify(`Queue checked ${res.checked || 0}: ${res.delivered || 0} delivered, ${res.retried || 0} still awaiting, ${res.refunded || 0} refunded.`);
+      loadAll();
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setRunningRetryQueue(false);
+    }
+  }
+
+  async function handleMarkNotificationsRead() {
+    try {
+      await api('/api/admin/notifications/read', { method: 'POST', body: JSON.stringify({}) });
+      loadAll();
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  }
 
   const origin = window.location.origin;
 
@@ -459,14 +531,21 @@ export const AdminPortal: React.FC<{
             <button
               key={item.id}
               onClick={() => setTab(item.id)}
-              className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-xs font-bold transition cursor-pointer ${
                 tab === item.id
                   ? 'bg-amber-500 text-slate-950'
                   : 'text-slate-300 hover:bg-slate-800 hover:text-white'
               }`}
             >
-              <item.icon className="w-4 h-4" />
-              {item.label}
+              <span className="flex items-center gap-3">
+                <item.icon className="w-4 h-4 shrink-0" />
+                {item.label}
+              </span>
+              {Number(item.badge || 0) > 0 && (
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${tab === item.id ? 'bg-slate-950 text-amber-400' : 'bg-amber-500 text-slate-950'}`}>
+                  {item.badge}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -499,6 +578,171 @@ export const AdminPortal: React.FC<{
         {toast && (
           <div className={`p-3.5 rounded-xl text-xs font-bold border ${toast.error ? 'bg-red-50 border-red-200 text-red-700' : 'bg-emerald-50 border-emerald-200 text-emerald-700'}`}>
             {toast.msg}
+          </div>
+        )}
+
+        {(unreadNotifications.length > 0 || (overview?.queues?.awaitingApprovalOrders || 0) > 0) && (
+          <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-amber-900 font-extrabold text-sm">
+                <Bell className="w-4 h-4 text-amber-600" />
+                <span>
+                  Admin Attention Needed
+                  {overview?.queues?.awaitingApprovalOrders > 0 && ` • ${overview.queues.awaitingApprovalOrders} order(s) awaiting MTN approval`}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setTab('pending_failed')}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer"
+                >
+                  Open Pending / Failed Orders
+                </button>
+                {unreadNotifications.length > 0 && (
+                  <button
+                    onClick={handleMarkNotificationsRead}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-bold cursor-pointer"
+                  >
+                    Mark Alerts Read ({unreadNotifications.length})
+                  </button>
+                )}
+              </div>
+            </div>
+            {unreadNotifications.slice(0, 3).map((n: any) => (
+              <div key={n.id} className="text-xs text-amber-900 bg-white/80 border border-amber-200 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <b>{n.title}:</b> {n.message}
+                </span>
+                <span className="text-[11px] text-amber-700 font-mono">{n.order_code || formatDateTime(n.created_at)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* PENDING / FAILED ORDERS TAB */}
+        {tab === 'pending_failed' && (
+          <div className="space-y-4">
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-black text-base text-slate-900">Pending, Awaiting Approval, Failed & Refunded Orders</h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Orders skipped by OrderMart (&quot;Not approved yet, left out&quot;) cost GHS 0.00 on your balance, auto-retry every 10 minutes for up to 24 hours, and auto-refund after 24 hours if still undelivered.
+                </p>
+              </div>
+              <button
+                onClick={handleRunRetryQueue}
+                disabled={runningRetryQueue}
+                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className={`w-3.5 h-3.5 ${runningRetryQueue ? 'animate-spin' : ''}`} />
+                {runningRetryQueue ? 'Checking Queue...' : 'Process Auto-Retry Queue Now'}
+              </button>
+            </div>
+
+            {attentionOrders.length === 0 ? (
+              <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-sm text-slate-500">
+                No pending, awaiting approval, failed, or refunded orders right now.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {attentionOrders.map((o) => {
+                  const deadlineMs = o.created_at ? new Date(o.created_at).getTime() + 24 * 60 * 60 * 1000 : null;
+                  return (
+                    <div key={o.id} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3 shadow-xs">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-black text-sm text-slate-900">{o.order_code}</span>
+                            <span
+                              className={`px-2.5 py-0.5 rounded-full text-[11px] font-black ${
+                                o.status === 'Awaiting approval'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : o.status === 'Refunded'
+                                    ? 'bg-purple-100 text-purple-800'
+                                    : o.status === 'Failed'
+                                      ? 'bg-red-100 text-red-800'
+                                      : 'bg-blue-100 text-blue-800'
+                              }`}
+                            >
+                              {o.status}
+                            </span>
+                            <span className="text-xs font-bold text-slate-600">{o.network} • {o.package_label}</span>
+                          </div>
+                          <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
+                            <span>Beneficiary: <b className="font-mono">{o.beneficiary_phone}</b></span>
+                            <span>Buyer: <b>{o.user_email || o.buyer_email}</b></span>
+                            <span>Paid: <b>{formatGHS(o.sale_price)}</b> ({o.payment_method})</span>
+                            <span>Supplier Cost: <b>{formatGHS(o.supplier_cost || 0)}</b></span>
+                            <span>Retries: <b>{o.retry_count || 0}</b></span>
+                            {o.next_retry_at && o.status === 'Awaiting approval' && (
+                              <span>Next Auto-Retry: <b>{formatDateTime(o.next_retry_at)}</b></span>
+                            )}
+                            {deadlineMs && o.status === 'Awaiting approval' && (
+                              <span>24h Refund Cutoff: <b>{formatDateTime(new Date(deadlineMs).toISOString())}</b></span>
+                            )}
+                            {o.refund_method && (
+                              <span>Refunded via <b>{o.refund_method}</b> ({o.refund_reference})</span>
+                            )}
+                          </div>
+                          {o.customer_notice && (
+                            <div className="text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 inline-block">
+                              Customer message: {o.customer_notice}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {['Awaiting approval', 'Pending'].includes(o.status) && (
+                            <button
+                              onClick={() => handleRetryOrder(o.id, o.order_code)}
+                              disabled={retryingOrderId === o.id}
+                              className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className={`w-3.5 h-3.5 ${retryingOrderId === o.id ? 'animate-spin' : ''}`} />
+                              {retryingOrderId === o.id ? 'Retrying...' : 'Retry order'}
+                            </button>
+                          )}
+                          {!['Delivered', 'Refunded'].includes(o.status) && (
+                            <button
+                              onClick={() => handleRefundOrder(o.id, o.order_code)}
+                              disabled={refundingOrderId === o.id}
+                              className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              {refundingOrderId === o.id ? 'Refunding...' : 'Refund Customer'}
+                            </button>
+                          )}
+                          {o.status !== 'Delivered' && o.status !== 'Refunded' && (
+                            <button
+                              onClick={() =>
+                                api(`/api/admin/orders/${o.id}`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ status: 'Delivered' }),
+                                }).then(() => {
+                                  notify(`Marked ${o.order_code} Delivered`);
+                                  loadAll();
+                                })
+                              }
+                              className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                            >
+                              Mark Delivered
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500 mb-1">
+                          Raw Vendor Response ({o.fulfillment_source || 'Unknown'})
+                        </div>
+                        <pre className="bg-slate-950 text-slate-100 rounded-xl p-3 text-[11px] font-mono overflow-x-auto whitespace-pre-wrap break-all">
+                          {o.fulfillment_response || 'No raw vendor response recorded.'}
+                        </pre>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

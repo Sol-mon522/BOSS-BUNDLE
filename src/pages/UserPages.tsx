@@ -472,8 +472,10 @@ export const OrdersView: React.FC<{
           <select value={status} onChange={(e) => setStatus(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-700">
             <option value="">All Status</option>
             <option value="Delivered">Delivered</option>
+            <option value="Awaiting approval">Awaiting approval</option>
             <option value="Processing">Processing</option>
             <option value="Pending">Pending</option>
+            <option value="Refunded">Refunded</option>
             <option value="Failed">Failed</option>
           </select>
           <select value={range} onChange={(e) => setRange(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-700">
@@ -538,6 +540,11 @@ export const OrdersView: React.FC<{
                     <td className="px-4 py-3">
                       <div className="font-bold text-slate-800">{o.network} {o.package_label}</div>
                       <div className="text-[11px] font-mono text-slate-400">#{o.order_code}</div>
+                      {o.customer_notice && o.status !== 'Delivered' && (
+                        <div className="mt-1 text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2 py-0.5 max-w-xs">
+                          {o.customer_notice}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-medium">{o.beneficiary_phone}</td>
                     <td className="px-4 py-3">
@@ -552,6 +559,8 @@ export const OrdersView: React.FC<{
                             ? 'bg-emerald-50 text-emerald-700'
                             : o.status === 'Failed'
                             ? 'bg-red-50 text-red-600'
+                            : o.status === 'Refunded'
+                            ? 'bg-purple-50 text-purple-700'
                             : 'bg-amber-50 text-amber-700'
                         }`}
                       >
@@ -596,6 +605,14 @@ export const OrdersView: React.FC<{
               <div>Payment: <b>{selectedOrder.payment_method}</b></div>
               <div>Fulfillment Source: <b>{selectedOrder.fulfillment_source}</b></div>
               <div>Status: <b>{selectedOrder.status}</b></div>
+              {selectedOrder.customer_notice && (
+                <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 font-semibold">
+                  {selectedOrder.customer_notice}
+                </div>
+              )}
+              {selectedOrder.refund_method && (
+                <div>Refund: <b>{selectedOrder.refund_method}</b> ({selectedOrder.refund_reference || 'Processed'})</div>
+              )}
               {selectedOrder.fulfillment_response && (
                 <div className="p-2 rounded-lg bg-slate-50 border text-[11px] font-mono break-all">
                   {selectedOrder.fulfillment_response}

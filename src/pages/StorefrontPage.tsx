@@ -56,7 +56,14 @@ export const StorefrontPage: React.FC<{
         }),
       });
       if (res.paid) {
-        setCheckoutMsg(`Order ${res.order.order_code} placed! ${selectedPkg.network} ${selectedPkg.label} will be delivered to ${phone}.`);
+        if (res.order?.status === 'Awaiting approval') {
+          setCheckoutMsg(
+            res.order.customer_notice ||
+              "Your number needs MTN approval, we'll deliver once approved."
+          );
+        } else {
+          setCheckoutMsg(`Order ${res.order.order_code} placed! ${selectedPkg.network} ${selectedPkg.label} will be delivered to ${phone}.`);
+        }
         setSelectedPkg(null);
         setPhone('');
       } else if (res.awaitingWebhook) {
@@ -229,7 +236,7 @@ export const StorefrontPage: React.FC<{
         onClose={() => setSandbox((s) => ({ ...s, open: false }))}
         onVerified={() => {
           setSandbox((s) => ({ ...s, open: false }));
-          setCheckoutMsg(`Payment confirmed! Bundle order has been dispatched.`);
+          setCheckoutMsg(`Payment confirmed! Order status is tracked in your receipt & order history.`);
         }}
       />
     </div>
