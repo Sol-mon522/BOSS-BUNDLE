@@ -1,0 +1,408 @@
+import { DatabaseSync } from 'node:sqlite';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { VIDEO_PACKAGES } from './packages-seed.js';
+import { hashPassword, generateCode } from './auth.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DB_PATH = path.join(__dirname, '..', 'boss_bundle.db');
+
+export const db = new DatabaseSync(DB_PATH);
+db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA foreign_keys = ON;');
+
+export function initDatabase() {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      first_name TEXT NOT NULL,
+      last_name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      whatsapp TEXT DEFAULT '',
+      business_name TEXT DEFAULT '',
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'user',
+      status TEXT NOT NULL DEFAULT 'active',
+      store_access INTEGER NOT NULL DEFAULT 0,
+      api_access INTEGER NOT NULL DEFAULT 0,
+      wallet_balance REAL NOT NULL DEFAULT 0.0,
+      referral_code TEXT UNIQUE NOT NULL,
+      referred_by_user_id INTEGER,
+      api_key TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS packages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      network TEXT NOT NULL,
+      volume_gb INTEGER NOT NULL,
+      label TEXT NOT NULL,
+      supplier_cost REAL NOT NULL DEFAULT 0,
+      base_price REAL NOT NULL,
+      non_agent_price REAL NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      sort_order INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS stores (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agent_id INTEGER UNIQUE NOT NULL,
+      store_name TEXT NOT NULL,
+      slug TEXT UNIQUE NOT NULL,
+      buy_code TEXT UNIQUE NOT NULL,
+      tagline TEXT DEFAULT 'Fast Delivery',
+      custom_domain TEXT DEFAULT '',
+      support_whatsapp TEXT DEFAULT '',
+      whatsapp_community_link TEXT DEFAULT '',
+      logo_url TEXT DEFAULT '',
+      announcement TEXT DEFAULT '',
+      accent_color TEXT DEFAULT '#4f46e5',
+      status TEXT NOT NULL DEFAULT 'active',
+      admin_approved INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (agent_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS store_packages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      store_id INTEGER NOT NULL,
+      package_id INTEGER NOT NULL,
+      sale_price REAL NOT NULL,
+      sub_agent_price REAL,
+      active INTEGER NOT NULL DEFAULT 1,
+      UNIQUE(store_id, package_id),
+      FOREIGN KEY (store_id) REFERENCES stores(id) ON DELETE CASCADE,
+      FOREIGN KEY (package_id) REFERENCES packages(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_code TEXT UNIQUE NOT NULL,
+      user_id INTEGER,
+      buyer_email TEXT DEFAULT '',
+      store_id INTEGER,
+      agent_id INTEGER,
+      package_id INTEGER NOT NULL,
+      network TEXT NOT NULL,
+      package_label TEXT NOT NULL,
+      volume_gb INTEGER NOT NULL,
+      beneficiary_phone TEXT NOT NULL,
+      supplier_cost REAL NOT NULL DEFAULT 0,
+      base_price REAL NOT NULL,
+      sale_price REAL NOT NULL,
+      agent_profit REAL NOT NULL DEFAULT 0,
+      platform_profit REAL NOT NULL DEFAULT 0,
+      payment_method TEXT NOT NULL,
+      payment_reference TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Pending',
+      fulfillment_source TEXT DEFAULT 'sandbox',
+      fulfillment_response TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS afa_orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_code TEXT UNIQUE NOT NULL,
+      transaction_code TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      full_name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      id_number TEXT NOT NULL,
+      dob TEXT NOT NULL,
+      location TEXT NOT NULL,
+      amount REAL NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Pending',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      transaction_id TEXT UNIQUE NOT NULL,
+      user_id INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      source TEXT NOT NULL,
+      amount REAL NOT NULL,
+      balance_before REAL NOT NULL,
+      balance_after REAL NOT NULL,
+      status TEXT NOT NULL DEFAULT 'COMPLETED',
+      order_code TEXT DEFAULT '',
+      reference TEXT DEFAULT '',
+      description TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS complaints (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket_number TEXT UNIQUE NOT NULL,
+      user_id INTEGER NOT NULL,
+      order_code TEXT DEFAULT '',
+      subject TEXT NOT NULL,
+      message TEXT NOT NULL,
+      admin_reply TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Resolving',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS role_upgrade_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      business_name TEXT NOT NULL,
+      requested_store_name TEXT DEFAULT '',
+      reason TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Pending',
+      reviewed_by INTEGER,
+      admin_note TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS withdrawals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agent_id INTEGER NOT NULL,
+      withdrawal_type TEXT NOT NULL,
+      momo_network TEXT DEFAULT '',
+      momo_number TEXT DEFAULT '',
+      momo_name TEXT DEFAULT '',
+      amount REAL NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Pending',
+      admin_note TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (agent_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS payment_gateways (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      provider TEXT UNIQUE NOT NULL,
+      display_name TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      mode TEXT NOT NULL DEFAULT 'sandbox',
+      config_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS supplier_apis (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      base_url TEXT NOT NULL DEFAULT '',
+      auth_type TEXT NOT NULL DEFAULT 'bearer',
+      auth_header_name TEXT DEFAULT 'Authorization',
+      api_key TEXT DEFAULT '',
+      api_secret TEXT DEFAULT '',
+      endpoint_path TEXT DEFAULT '/orders',
+      http_method TEXT DEFAULT 'POST',
+      payload_template TEXT DEFAULT '{"network":"{{network_code}}","volume":"{{volume_gb}}","phone":"{{phone}}","reference":"{{reference}}"}',
+      network_map_json TEXT DEFAULT '{"AT - iShare":"ishare","TELECEL":"telecel","MTN":"mtn","AT - BigTime":"bigtime"}',
+      last_test_status TEXT DEFAULT '',
+      last_test_at TEXT DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS platform_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS api_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      category TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      status_code INTEGER DEFAULT 200,
+      success INTEGER NOT NULL DEFAULT 1,
+      summary TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS payment_intents (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reference TEXT UNIQUE NOT NULL,
+      purpose TEXT NOT NULL,
+      user_id INTEGER,
+      provider TEXT NOT NULL,
+      amount REAL NOT NULL,
+      metadata_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  // Safe column migrations for existing databases
+  const pkgCols = db.prepare("PRAGMA table_info(packages)").all().map((c) => c.name);
+  if (!pkgCols.includes('supplier_cost')) {
+    db.exec('ALTER TABLE packages ADD COLUMN supplier_cost REAL NOT NULL DEFAULT 0;');
+    db.exec('UPDATE packages SET supplier_cost = ROUND(base_price * 0.92, 2) WHERE supplier_cost = 0;');
+  }
+  const ordCols = db.prepare("PRAGMA table_info(orders)").all().map((c) => c.name);
+  if (!ordCols.includes('supplier_cost')) {
+    db.exec('ALTER TABLE orders ADD COLUMN supplier_cost REAL NOT NULL DEFAULT 0;');
+  }
+  if (!ordCols.includes('platform_profit')) {
+    db.exec('ALTER TABLE orders ADD COLUMN platform_profit REAL NOT NULL DEFAULT 0;');
+  }
+  const storeCols = db.prepare("PRAGMA table_info(stores)").all().map((c) => c.name);
+  if (!storeCols.includes('custom_domain')) db.exec("ALTER TABLE stores ADD COLUMN custom_domain TEXT DEFAULT '';");
+  if (!storeCols.includes('whatsapp_community_link')) db.exec("ALTER TABLE stores ADD COLUMN whatsapp_community_link TEXT DEFAULT '';");
+  if (!storeCols.includes('logo_url')) db.exec("ALTER TABLE stores ADD COLUMN logo_url TEXT DEFAULT '';");
+  if (!storeCols.includes('announcement')) db.exec("ALTER TABLE stores ADD COLUMN announcement TEXT DEFAULT '';");
+
+  const spCols = db.prepare("PRAGMA table_info(store_packages)").all().map((c) => c.name);
+  if (!spCols.includes('sub_agent_price')) db.exec("ALTER TABLE store_packages ADD COLUMN sub_agent_price REAL;");
+
+  seedInitialData();
+}
+
+function seedInitialData() {
+  const now = new Date().toISOString();
+
+  // 1. Seed exact packages from video if empty
+  const pkgCount = db.prepare('SELECT COUNT(*) as c FROM packages').get().c;
+  if (pkgCount === 0) {
+    const insertPkg = db.prepare(
+      'INSERT INTO packages (network, volume_gb, label, supplier_cost, base_price, non_agent_price, active, sort_order) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
+    );
+    VIDEO_PACKAGES.forEach((p, idx) => {
+      const supplierCost = Number((p.base_price * 0.92).toFixed(2));
+      insertPkg.run(p.network, p.volume_gb, p.label, supplierCost, p.base_price, p.non_agent_price, idx + 1);
+    });
+  }
+
+  // 2. Seed platform settings
+  const defaultSettings = {
+    site_name: 'BOSS_BUNDLE',
+    afa_price: '15.00',
+    withdrawal_maturity_goal: '100.00',
+    withdrawal_fee_pct: '2.0',
+    agent_upgrade_fee: '0.00',
+    auto_grant_agent_store: 'false',
+    fulfillment_mode: 'sandbox',
+    require_store_approval: 'false',
+    auto_approve_agent_upgrades: 'false',
+    max_agent_markup_pct: '100',
+    referral_bonus_amount: '5.00',
+    community_whatsapp_url: 'https://chat.whatsapp.com/',
+    support_phone: '0200000000',
+  };
+  const upsertSetting = db.prepare(
+    'INSERT OR IGNORE INTO platform_settings (key, value) VALUES (?, ?)'
+  );
+  for (const [k, v] of Object.entries(defaultSettings)) {
+    upsertSetting.run(k, v);
+  }
+
+  // 3. Seed payment gateways (Paystack enabled in sandbox mode by default so checkout works out of the box)
+  const gatewayDefaults = [
+    {
+      provider: 'paystack',
+      display_name: 'Paystack',
+      enabled: 1,
+      mode: 'sandbox',
+      config: {
+        publicKey: process.env.PAYSTACK_PUBLIC_KEY || '',
+        secretKey: process.env.PAYSTACK_SECRET_KEY || '',
+        webhookSecret: process.env.PAYSTACK_WEBHOOK_SECRET || '',
+        currency: 'GHS',
+      },
+    },
+    {
+      provider: 'flutterwave',
+      display_name: 'Flutterwave',
+      enabled: 0,
+      mode: 'sandbox',
+      config: {
+        publicKey: '',
+        secretKey: '',
+        encryptionKey: '',
+        currency: 'GHS',
+      },
+    },
+    {
+      provider: 'hubtel',
+      display_name: 'Hubtel / Direct MoMo API',
+      enabled: 0,
+      mode: 'sandbox',
+      config: {
+        clientId: '',
+        clientSecret: '',
+        merchantAccountNumber: '',
+      },
+    },
+    {
+      provider: 'manual_momo',
+      display_name: 'Manual Mobile Money',
+      enabled: 1,
+      mode: 'live',
+      config: {
+        network: 'MTN MoMo',
+        number: '0550000000',
+        accountName: 'BOSS_BUNDLE ENTERPRISE',
+        instructions: 'Send exact amount and use your Payment Reference as MoMo reference.',
+      },
+    },
+    {
+      provider: 'custom_payment',
+      display_name: 'Custom Payment API',
+      enabled: 0,
+      mode: 'sandbox',
+      config: {
+        name: 'Custom Gateway',
+        initUrl: '',
+        verifyUrl: '',
+        apiKey: '',
+        authHeader: 'Authorization',
+      },
+    },
+  ];
+  const insertGw = db.prepare(
+    'INSERT OR IGNORE INTO payment_gateways (provider, display_name, enabled, mode, config_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+  );
+  for (const gw of gatewayDefaults) {
+    insertGw.run(gw.provider, gw.display_name, gw.enabled, gw.mode, JSON.stringify(gw.config), now);
+  }
+
+  // 4. Seed default supplier API template if none
+  const supplierCount = db.prepare('SELECT COUNT(*) as c FROM supplier_apis').get().c;
+  if (supplierCount === 0) {
+    db.prepare(
+      `INSERT INTO supplier_apis (name, enabled, base_url, auth_type, auth_header_name, api_key, endpoint_path, http_method, updated_at)
+       VALUES (?, 0, ?, 'bearer', 'Authorization', '', '/api/v1/bundle/purchase', 'POST', ?)`
+    ).run('Primary Telecom Supplier API', 'https://api.example-supplier.com', now);
+  }
+
+  // 5. Ensure fresh Super Admin account exists (boss@bossbundle.com / BossAdmin@2026)
+  const freshAdmin = db.prepare("SELECT id FROM users WHERE email = 'boss@bossbundle.com'").get();
+  if (!freshAdmin) {
+    db.prepare(
+      `INSERT INTO users (username, email, first_name, last_name, phone, whatsapp, business_name, password_hash, role, status, store_access, api_access, wallet_balance, referral_code, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'super_admin', 'active', 1, 1, 0.0, ?, ?)`
+    ).run(
+      'bossadmin',
+      'boss@bossbundle.com',
+      'Boss',
+      'Admin',
+      '0200000000',
+      '0200000000',
+      'BOSS_BUNDLE HQ',
+      hashPassword('BossAdmin@2026'),
+      generateCode('', 8),
+      now
+    );
+  }
+}
+
+export function getSettingsMap() {
+  const rows = db.prepare('SELECT key, value FROM platform_settings').all();
+  return Object.fromEntries(rows.map((r) => [r.key, r.value]));
+}
+
+export function logApiActivity(category, provider, endpoint, statusCode, success, summary) {
+  db.prepare(
+    'INSERT INTO api_logs (category, provider, endpoint, status_code, success, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(category, provider, endpoint, statusCode || 0, success ? 1 : 0, summary, new Date().toISOString());
+}

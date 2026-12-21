@@ -1,0 +1,2119 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { db, initDatabase, getSettingsMap, logApiActivity } from './db.js';
+import { hashPassword, verifyPassword, signToken, verifyToken, generateCode } from './auth.js';
+import {
+  getGateway,
+  getEnabledGatewaysPublic,
+  initializePayment,
+  verifyExternalPayment,
+  verifyPaystackWebhookSignature,
+  dispatchOrderToSupplier,
+} from './services/integrations.js';
+import { recordTransaction, createAndDispatchOrder, settlePaymentIntent } from './settlement.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+initDatabase();
+
+const app = express();
+const PORT = Number(process.env.PORT || 5000);
+
+app.use(cors());
+
+// Capture raw body for Paystack webhook signature verification
+app.use(
+  express.json({
+    limit: '2mb',
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
+
+function sanitizeUser(user) {
+  if (!user) return null;
+  const { password_hash, ...safe } = user;
+  return {
+    ...safe,
+    store_access: Boolean(safe.store_access),
+    api_access: Boolean(safe.api_access),
+    wallet_balance: Number(safe.wallet_balance || 0),
+  };
+}
+
+function getAuthUser(req) {
+  const auth = req.headers.authorization || '';
+  if (!auth.startsWith('Bearer ')) return null;
+  const payload = verifyToken(auth.slice(7));
+  if (!payload?.userId) return null;
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(payload.userId);
+  if (!user || user.status !== 'active') return null;
+  return user;
+}
+
+function requireAuth(req, res, next) {
+  const user = getAuthUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required' });
+  req.user = user;
+  next();
+}
+
+function requireRole(...roles) {
+  return (req, res, next) => {
+    const user = getAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'Authentication required' });
+    if (!roles.includes(user.role)) {
+      return res.status(403).json({ error: 'Insufficient permissions for this action' });
+    }
+    req.user = user;
+    next();
+  };
+}
+
+function getEffectivePackagePrice(pkg, role) {
+  if (role === 'agent' || role === 'super_admin') {
+    return Number(pkg.base_price);
+  }
+  return Number(pkg.non_agent_price);
+}
+
+function slugify(text) {
+  return String(text || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || `store-${generateCode('', 4).toLowerCase()}`;
+}
+
+function buildDateFilterSql(range, column = 'created_at') {
+  if (range === 'today') {
+    return `AND date(${column}) = date('now')`;
+  }
+  if (range === '7d') {
+    return `AND datetime(${column}) >= datetime('now', '-7 days')`;
+  }
+  if (range === '30d') {
+    return `AND datetime(${column}) >= datetime('now', '-30 days')`;
+  }
+  return '';
+}
+
+// ==========================================
+// PUBLIC CONFIG & HEALTH
+// ==========================================
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'BOSS_BUNDLE', timestamp: new Date().toISOString() });
+});
+
+app.get('/api/public/config', (_req, res) => {
+  const settings = getSettingsMap();
+  res.json({
+    siteName: settings.site_name || 'BOSS_BUNDLE',
+    afaPrice: Number(settings.afa_price || 15),
+    maturityGoal: Number(settings.withdrawal_maturity_goal || 100),
+    communityWhatsappUrl: settings.community_whatsapp_url || 'https://chat.whatsapp.com/',
+    supportPhone: settings.support_phone || '',
+    paymentGateways: getEnabledGatewaysPublic(),
+  });
+});
+
+// ==========================================
+// AUTHENTICATION & PROFILE
+// ==========================================
+app.post('/api/auth/register', (req, res) => {
+  const {
+    firstName,
+    lastName,
+    username,
+    email,
+    phone,
+    password,
+    referralCode,
+    businessName,
+    requestedStoreName = '',
+    accountType = 'user',
+  } = req.body || {};
+  if (!firstName || !lastName || !email || !phone || !password) {
+    return res.status(400).json({ error: 'Please fill in all required fields.' });
+  }
+  if (String(password).length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  }
+
+  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanUsername = slugify(username || cleanEmail.split('@')[0]).replace(/-/g, '');
+
+  const existing = db.prepare('SELECT id FROM users WHERE email = ? OR username = ?').get(cleanEmail, cleanUsername);
+  if (existing) {
+    return res.status(409).json({ error: 'An account with this email or username already exists.' });
+  }
+
+  let referredBy = null;
+  if (referralCode) {
+    const refUser = db.prepare('SELECT id FROM users WHERE referral_code = ?').get(String(referralCode).trim().toUpperCase());
+    if (refUser) referredBy = refUser.id;
+  }
+
+  const settings = getSettingsMap();
+  const isAgentSignup = accountType === 'agent';
+  const assignedRole = isAgentSignup ? 'agent' : 'user';
+  const autoStore = isAgentSignup && settings.auto_grant_agent_store === 'true' ? 1 : 0;
+
+  const now = new Date().toISOString();
+  const newRefCode = generateCode('', 8);
+
+  const info = db.prepare(
+    `INSERT INTO users (username, email, first_name, last_name, phone, business_name, password_hash, role, status, store_access, api_access, wallet_balance, referral_code, referred_by_user_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, 0.0, ?, ?, ?)`
+  ).run(
+    cleanUsername,
+    cleanEmail,
+    String(firstName).trim(),
+    String(lastName).trim(),
+    String(phone).trim(),
+    String(businessName || '').trim(),
+    hashPassword(password),
+    assignedRole,
+    autoStore,
+    newRefCode,
+    referredBy,
+    now
+  );
+
+  // If registering as Agent and store access requires Super Admin approval, queue a request
+  if (isAgentSignup && !autoStore) {
+    db.prepare(
+      "INSERT INTO role_upgrade_requests (user_id, business_name, requested_store_name, reason, status, created_at) VALUES (?, ?, ?, ?, 'Pending', ?)"
+    ).run(
+      info.lastInsertRowid,
+      String(businessName || `${firstName} Bundle Store`).trim(),
+      String(requestedStoreName || '').trim(),
+      'Registered as Agent — requesting Super Admin Store Access',
+      now
+    );
+  }
+
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
+  const token = signToken({ userId: user.id, role: user.role });
+  res.status(201).json({ token, user: sanitizeUser(user) });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) {
+    return res.status(400).json({ error: 'Email and password are required.' });
+  }
+  const cleanInput = String(email).trim().toLowerCase();
+  const user = db.prepare('SELECT * FROM users WHERE lower(email) = ? OR lower(username) = ?').get(cleanInput, cleanInput);
+  if (!user || !verifyPassword(password, user.password_hash)) {
+    return res.status(401).json({ error: 'Invalid email or password.' });
+  }
+  if (user.status !== 'active') {
+    return res.status(403).json({ error: 'Your account has been suspended by Super Admin.' });
+  }
+  const token = signToken({ userId: user.id, role: user.role });
+  res.json({ token, user: sanitizeUser(user) });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  const store = db.prepare('SELECT * FROM stores WHERE agent_id = ?').get(req.user.id);
+  const stats = db.prepare(`
+    SELECT
+      COUNT(*) as totalOrders,
+      SUM(CASE WHEN status = 'Delivered' THEN 1 ELSE 0 END) as completedOrders,
+      COALESCE(SUM(sale_price), 0) as lifetimeSpent
+    FROM orders WHERE user_id = ?
+  `).get(req.user.id);
+
+  const monthSpent = db.prepare(`
+    SELECT COALESCE(SUM(sale_price), 0) as total
+    FROM orders WHERE user_id = ? AND strftime('%Y-%m', created_at) = strftime('%Y-%m', 'now')
+  `).get(req.user.id).total;
+
+  const yearSpent = db.prepare(`
+    SELECT COALESCE(SUM(sale_price), 0) as total
+    FROM orders WHERE user_id = ? AND strftime('%Y', created_at) = strftime('%Y', 'now')
+  `).get(req.user.id).total;
+
+  res.json({
+    user: sanitizeUser(req.user),
+    store: store || null,
+    stats: {
+      totalOrders: stats.totalOrders || 0,
+      completedOrders: stats.completedOrders || 0,
+      successRate: stats.totalOrders ? Number((((stats.completedOrders || 0) / stats.totalOrders) * 100).toFixed(1)) : 0,
+      lifetimeSpent: Number((stats.lifetimeSpent || 0).toFixed(2)),
+      monthSpent: Number((monthSpent || 0).toFixed(2)),
+      yearSpent: Number((yearSpent || 0).toFixed(2)),
+    },
+  });
+});
+
+app.put('/api/profile', requireAuth, (req, res) => {
+  const { firstName, lastName, phone, whatsapp, businessName } = req.body || {};
+  db.prepare(
+    'UPDATE users SET first_name = ?, last_name = ?, phone = ?, whatsapp = ?, business_name = ? WHERE id = ?'
+  ).run(
+    firstName ?? req.user.first_name,
+    lastName ?? req.user.last_name,
+    phone ?? req.user.phone,
+    whatsapp ?? req.user.whatsapp,
+    businessName ?? req.user.business_name,
+    req.user.id
+  );
+  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  res.json({ user: sanitizeUser(updated) });
+});
+
+app.post('/api/profile/password', requireAuth, (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!verifyPassword(currentPassword || '', req.user.password_hash)) {
+    return res.status(400).json({ error: 'Current password is incorrect.' });
+  }
+  if (!newPassword || String(newPassword).length < 6) {
+    return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+  }
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), req.user.id);
+  res.json({ ok: true, message: 'Password updated successfully.' });
+});
+
+app.post('/api/profile/api-key', requireAuth, (req, res) => {
+  if (req.user.role === 'user') {
+    return res.status(403).json({ error: 'Only approved Agents or Super Admin can generate API keys.' });
+  }
+  if (req.user.role === 'agent' && !req.user.api_access) {
+    return res.status(403).json({ error: 'API access has not been enabled for your account by Super Admin.' });
+  }
+  const key = `bb_live_${generateCode('', 24).toLowerCase()}`;
+  db.prepare('UPDATE users SET api_key = ? WHERE id = ?').run(key, req.user.id);
+  res.json({ apiKey: key });
+});
+
+// ==========================================
+// DATA PACKAGES & DASHBOARD SUMMARY
+// ==========================================
+app.get('/api/packages', (req, res) => {
+  const user = getAuthUser(req);
+  const role = user?.role || 'user';
+  const rows = db.prepare('SELECT * FROM packages WHERE active = 1 ORDER BY sort_order ASC, id ASC').all();
+  const packages = rows.map((p) => ({
+    ...p,
+    price: getEffectivePackagePrice(p, role),
+    base_price: role === 'agent' || role === 'super_admin' ? Number(p.base_price) : undefined,
+  }));
+  res.json({ packages });
+});
+
+app.get('/api/dashboard/summary', requireAuth, (req, res) => {
+  const todayOrders = db.prepare(`
+    SELECT
+      COUNT(*) as totalCount,
+      SUM(CASE WHEN status = 'Delivered' THEN 1 ELSE 0 END) as completedCount,
+      COALESCE(SUM(CASE WHEN status = 'Delivered' THEN volume_gb ELSE 0 END), 0) as completedGb,
+      COALESCE(SUM(CASE WHEN status = 'Delivered' THEN sale_price ELSE 0 END), 0) as completedGhs,
+      SUM(CASE WHEN status IN ('Pending', 'Processing') THEN 1 ELSE 0 END) as pendingCount,
+      COALESCE(SUM(CASE WHEN status IN ('Pending', 'Processing') THEN volume_gb ELSE 0 END), 0) as pendingGb,
+      COALESCE(SUM(CASE WHEN status IN ('Pending', 'Processing') THEN sale_price ELSE 0 END), 0) as pendingGhs,
+      COALESCE(SUM(sale_price), 0) as totalSpent
+    FROM orders
+    WHERE user_id = ? AND date(created_at) = date('now')
+  `).get(req.user.id);
+
+  const todayAfa = db.prepare(`
+    SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as ghs
+    FROM afa_orders
+    WHERE user_id = ? AND date(created_at) = date('now')
+  `).get(req.user.id);
+
+  const todayCredit = db.prepare(`
+    SELECT COALESCE(SUM(amount), 0) as total
+    FROM transactions
+    WHERE user_id = ? AND amount > 0 AND date(created_at) = date('now')
+  `).get(req.user.id).total;
+
+  res.json({
+    walletBalance: Number(req.user.wallet_balance || 0),
+    todayWalletCredit: Number((todayCredit || 0).toFixed(2)),
+    todayOrders: {
+      totalCount: todayOrders.totalCount || 0,
+      completedCount: todayOrders.completedCount || 0,
+      completedGb: todayOrders.completedGb || 0,
+      completedGhs: Number((todayOrders.completedGhs || 0).toFixed(2)),
+      pendingCount: todayOrders.pendingCount || 0,
+      pendingGb: todayOrders.pendingGb || 0,
+      pendingGhs: Number((todayOrders.pendingGhs || 0).toFixed(2)),
+      afaCount: todayAfa.count || 0,
+      afaGhs: Number((todayAfa.ghs || 0).toFixed(2)),
+      spentGhs: Number((todayOrders.totalSpent || 0).toFixed(2)),
+    },
+  });
+});
+
+// ==========================================
+// ORDERS & BULK ORDERS
+// ==========================================
+app.post('/api/orders/purchase', requireAuth, async (req, res) => {
+  try {
+    if (req.user.role === 'super_admin') {
+      return res.status(403).json({
+        error: 'Super Admin accounts manage and monetize BOSS_BUNDLE and do not purchase data bundles.',
+      });
+    }
+    const { items, paymentMethod = 'wallet', callbackUrl } = req.body || {};
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'At least one bundle item is required.' });
+    }
+
+    const resolvedItems = [];
+    let totalCost = 0;
+
+    for (const item of items) {
+      const phone = String(item.beneficiaryPhone || '').replace(/\s+/g, '');
+      if (!/^\d{9,15}$/.test(phone)) {
+        return res.status(400).json({ error: `Invalid beneficiary phone number: ${item.beneficiaryPhone}` });
+      }
+      const pkg = db.prepare('SELECT * FROM packages WHERE id = ? AND active = 1').get(item.packageId);
+      if (!pkg) {
+        return res.status(404).json({ error: `Package #${item.packageId} is unavailable.` });
+      }
+      const price = getEffectivePackagePrice(pkg, req.user.role);
+      totalCost += price;
+      resolvedItems.push({ pkg, packageId: pkg.id, beneficiaryPhone: phone, salePrice: price });
+    }
+
+    totalCost = Number(totalCost.toFixed(2));
+
+    if (paymentMethod === 'wallet') {
+      const currentUser = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+      if (Number(currentUser.wallet_balance) < totalCost) {
+        return res.status(400).json({
+          error: `Insufficient wallet balance (GHS ${Number(currentUser.wallet_balance).toFixed(2)}). Need GHS ${totalCost.toFixed(2)}.`,
+        });
+      }
+
+      let runningBalance = Number(currentUser.wallet_balance);
+      const createdOrders = [];
+
+      for (const item of resolvedItems) {
+        const before = runningBalance;
+        const after = Number((before - item.salePrice).toFixed(2));
+        runningBalance = after;
+
+        const order = await createAndDispatchOrder({
+          userId: currentUser.id,
+          buyerEmail: currentUser.email,
+          pkg: item.pkg,
+          beneficiaryPhone: item.beneficiaryPhone,
+          salePrice: item.salePrice,
+          basePrice: Number(item.pkg.base_price),
+          paymentMethod: 'wallet',
+          paymentReference: generateCode('WLT-', 8),
+        });
+        createdOrders.push(order);
+
+        recordTransaction({
+          userId: currentUser.id,
+          type: 'BUNDLE PURCHASE',
+          source: 'WALLET',
+          amount: -item.salePrice,
+          balanceBefore: before,
+          balanceAfter: after,
+          status: 'COMPLETED',
+          orderCode: order.order_code,
+          description: `${item.pkg.network} ${item.pkg.label} to ${item.beneficiaryPhone}`,
+        });
+      }
+
+      db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(runningBalance, currentUser.id);
+      return res.json({ paid: true, orders: createdOrders, walletBalance: runningBalance });
+    }
+
+    // External payment gateway checkout
+    const reference = `BB-ORD-${generateCode('', 10)}`;
+    const metadata = {
+      buyerEmail: req.user.email,
+      items: resolvedItems.map((i) => ({
+        packageId: i.packageId,
+        beneficiaryPhone: i.beneficiaryPhone,
+        salePrice: i.salePrice,
+      })),
+    };
+
+    db.prepare(
+      'INSERT INTO payment_intents (reference, purpose, user_id, provider, amount, metadata_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(reference, 'bundle_checkout', req.user.id, paymentMethod, totalCost, JSON.stringify(metadata), 'pending', new Date().toISOString());
+
+    const init = await initializePayment({
+      provider: paymentMethod,
+      email: req.user.email,
+      amount: totalCost,
+      reference,
+      callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/?payment_ref=${reference}`,
+      metadata,
+    });
+
+    res.json({ paid: false, amount: totalCost, ...init });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders/bulk/validate', requireAuth, (req, res) => {
+  const { network, rawText } = req.body || {};
+  if (!network) return res.status(400).json({ error: 'Please select a network first.' });
+  if (!rawText || !String(rawText).trim()) {
+    return res.status(400).json({ error: 'Please upload a CSV file or enter phone & GB lines.' });
+  }
+
+  const networkPkgs = db.prepare('SELECT * FROM packages WHERE network = ? AND active = 1').all(network);
+  const pkgByGb = new Map(networkPkgs.map((p) => [Number(p.volume_gb), p]));
+
+  const lines = String(rawText)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const valid = [];
+  const invalid = [];
+
+  lines.forEach((line, idx) => {
+    // Skip header line
+    if (idx === 0 && /phone|number|beneficiary/i.test(line)) return;
+    const parts = line.split(/[,\s;\t]+/).filter(Boolean);
+    if (parts.length < 2) {
+      invalid.push({ line: idx + 1, raw: line, reason: 'Expected format: Phone,VolumeGB' });
+      return;
+    }
+    const phone = parts[0].replace(/\D/g, '');
+    const gb = Number(String(parts[1]).replace(/[^0-9.]/g, ''));
+    if (!/^\d{9,15}$/.test(phone)) {
+      invalid.push({ line: idx + 1, raw: line, reason: 'Invalid phone number' });
+      return;
+    }
+    const pkg = pkgByGb.get(gb);
+    if (!pkg) {
+      invalid.push({ line: idx + 1, raw: line, reason: `No ${gb}GB package found for ${network}` });
+      return;
+    }
+    const price = getEffectivePackagePrice(pkg, req.user.role);
+    valid.push({
+      line: idx + 1,
+      packageId: pkg.id,
+      network: pkg.network,
+      label: pkg.label,
+      volumeGb: pkg.volume_gb,
+      beneficiaryPhone: phone,
+      price,
+    });
+  });
+
+  const totalCost = Number(valid.reduce((sum, v) => sum + v.price, 0).toFixed(2));
+  res.json({ valid, invalid, totalCost });
+});
+
+app.get('/api/orders', requireAuth, (req, res) => {
+  const { network = '', status = '', range = 'all', search = '' } = req.query;
+  const dateSql = buildDateFilterSql(range, 'created_at');
+
+  let sql = `SELECT * FROM orders WHERE user_id = ? ${dateSql}`;
+  const params = [req.user.id];
+
+  if (network) {
+    sql += ' AND network = ?';
+    params.push(network);
+  }
+  if (status) {
+    sql += ' AND status = ?';
+    params.push(status);
+  }
+  if (search) {
+    sql += ' AND (order_code LIKE ? OR beneficiary_phone LIKE ? OR package_label LIKE ?)';
+    const q = `%${search}%`;
+    params.push(q, q, q);
+  }
+  sql += ' ORDER BY id DESC LIMIT 200';
+
+  const orders = db.prepare(sql).all(...params);
+  const summary = db.prepare(`
+    SELECT
+      COUNT(*) as total,
+      SUM(CASE WHEN status = 'Delivered' THEN 1 ELSE 0 END) as completed,
+      SUM(CASE WHEN status IN ('Pending', 'Processing') THEN 1 ELSE 0 END) as processing,
+      SUM(CASE WHEN status = 'Failed' THEN 1 ELSE 0 END) as failed
+    FROM orders WHERE user_id = ?
+  `).get(req.user.id);
+
+  res.json({
+    orders,
+    summary: {
+      total: summary.total || 0,
+      completed: summary.completed || 0,
+      processing: summary.processing || 0,
+      failed: summary.failed || 0,
+    },
+  });
+});
+
+// ==========================================
+// AFA ORDERS
+// ==========================================
+app.get('/api/afa-orders', requireAuth, (req, res) => {
+  const orders = db.prepare('SELECT * FROM afa_orders WHERE user_id = ? ORDER BY id DESC').all(req.user.id);
+  const summary = {
+    total: orders.length,
+    pending: orders.filter((o) => o.status === 'Pending').length,
+    processing: orders.filter((o) => o.status === 'Processing').length,
+    delivered: orders.filter((o) => o.status === 'Delivered').length,
+    cancelled: orders.filter((o) => o.status === 'Cancelled').length,
+  };
+  res.json({ orders, summary });
+});
+
+app.post('/api/afa-orders', requireAuth, async (req, res) => {
+  try {
+    const { fullName, phone, idNumber, dob, location, paymentMethod = 'wallet', callbackUrl } = req.body || {};
+    if (!fullName || !phone || !idNumber || !dob || !location) {
+      return res.status(400).json({ error: 'All AFA registration fields are required.' });
+    }
+    const fee = Number(getSettingsMap().afa_price || 15);
+
+    if (paymentMethod === 'wallet') {
+      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+      if (Number(user.wallet_balance) < fee) {
+        return res.status(400).json({ error: `Insufficient wallet balance. AFA registration costs GHS ${fee.toFixed(2)}.` });
+      }
+      const before = Number(user.wallet_balance);
+      const after = Number((before - fee).toFixed(2));
+      db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, user.id);
+
+      const orderCode = `AFA-${generateCode('', 8)}`;
+      const txCode = generateCode('TX-', 8);
+      db.prepare(
+        `INSERT INTO afa_orders (order_code, transaction_code, user_id, full_name, phone, id_number, dob, location, amount, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?)`
+      ).run(orderCode, txCode, user.id, fullName, phone, idNumber, dob, location, fee, new Date().toISOString());
+
+      recordTransaction({
+        userId: user.id,
+        type: 'AFA REGISTRATION',
+        source: 'WALLET',
+        amount: -fee,
+        balanceBefore: before,
+        balanceAfter: after,
+        status: 'COMPLETED',
+        orderCode,
+        description: `MTN AFA Registration for ${fullName}`,
+      });
+
+      return res.status(201).json({ paid: true, orderCode, walletBalance: after });
+    }
+
+    const reference = `BB-AFA-${generateCode('', 10)}`;
+    const metadata = { fullName, phone, idNumber, dob, location };
+    db.prepare(
+      'INSERT INTO payment_intents (reference, purpose, user_id, provider, amount, metadata_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(reference, 'afa_order', req.user.id, paymentMethod, fee, JSON.stringify(metadata), 'pending', new Date().toISOString());
+
+    const init = await initializePayment({
+      provider: paymentMethod,
+      email: req.user.email,
+      amount: fee,
+      reference,
+      callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/?payment_ref=${reference}`,
+      metadata,
+    });
+
+    res.json({ paid: false, amount: fee, ...init });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// TRANSACTIONS & WALLET & PAYMENTS
+// ==========================================
+app.get('/api/transactions', requireAuth, (req, res) => {
+  const { type = '', source = '', range = 'all', statsDate = '' } = req.query;
+  const dateSql = buildDateFilterSql(range, 'created_at');
+
+  let sql = `SELECT * FROM transactions WHERE user_id = ? ${dateSql}`;
+  const params = [req.user.id];
+  if (type) {
+    sql += ' AND type = ?';
+    params.push(type);
+  }
+  if (source) {
+    sql += ' AND source = ?';
+    params.push(source);
+  }
+  sql += ' ORDER BY id DESC LIMIT 200';
+  const transactions = db.prepare(sql).all(...params);
+
+  const targetDate = statsDate || new Date().toISOString().slice(0, 10);
+  const dayStats = db.prepare(`
+    SELECT
+      COALESCE(SUM(CASE WHEN amount > 0 AND type != 'REFUND' THEN amount ELSE 0 END), 0) as income,
+      COALESCE(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 0) as expenses,
+      COALESCE(SUM(CASE WHEN type = 'REFUND' THEN amount ELSE 0 END), 0) as refunds
+    FROM transactions
+    WHERE user_id = ? AND date(created_at) = ?
+  `).get(req.user.id, targetDate);
+
+  const totalCount = db.prepare('SELECT COUNT(*) as c FROM transactions WHERE user_id = ?').get(req.user.id).c;
+
+  res.json({
+    transactions,
+    balance: Number(req.user.wallet_balance || 0),
+    totalTransactions: totalCount,
+    dayStats: {
+      income: Number((dayStats.income || 0).toFixed(2)),
+      expenses: Number((dayStats.expenses || 0).toFixed(2)),
+      refunds: Number((dayStats.refunds || 0).toFixed(2)),
+    },
+  });
+});
+
+app.post('/api/wallet/topup/init', requireAuth, async (req, res) => {
+  try {
+    const { amount, provider = 'paystack', callbackUrl } = req.body || {};
+    const numAmount = Number(amount);
+    if (!Number.isFinite(numAmount) || numAmount < 1) {
+      return res.status(400).json({ error: 'Minimum top-up amount is GHS 1.00.' });
+    }
+
+    const reference = `BB-TOP-${generateCode('', 10)}`;
+    db.prepare(
+      'INSERT INTO payment_intents (reference, purpose, user_id, provider, amount, metadata_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(reference, 'wallet_topup', req.user.id, provider, numAmount, JSON.stringify({ email: req.user.email }), 'pending', new Date().toISOString());
+
+    const init = await initializePayment({
+      provider,
+      email: req.user.email,
+      amount: numAmount,
+      reference,
+      callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/?payment_ref=${reference}`,
+      metadata: { purpose: 'wallet_topup', userId: req.user.id },
+    });
+
+    res.json({ amount: numAmount, ...init });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/payments/verify', async (req, res) => {
+  try {
+    const { reference } = req.body || {};
+    if (!reference) return res.status(400).json({ error: 'Payment reference is required.' });
+
+    const intent = db.prepare('SELECT * FROM payment_intents WHERE reference = ?').get(reference);
+    if (!intent) return res.status(404).json({ error: 'Payment reference not found.' });
+
+    if (intent.status === 'completed') {
+      return res.json({ verified: true, alreadyCompleted: true });
+    }
+
+    if (intent.provider === 'manual_momo') {
+      return res.json({
+        verified: false,
+        pendingApproval: true,
+        message: 'Manual MoMo payment recorded and awaiting Super Admin confirmation.',
+      });
+    }
+
+    await verifyExternalPayment(intent.provider, reference);
+    const settled = await settlePaymentIntent(reference, intent.provider.toUpperCase());
+    res.json({ verified: true, ...settled });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/payments/paystack/webhook', async (req, res) => {
+  try {
+    const gw = getGateway('paystack');
+    const secret = gw?.config?.webhookSecret || gw?.config?.secretKey || '';
+    const sig = req.headers['x-paystack-signature'];
+    if (secret && !verifyPaystackWebhookSignature(req.rawBody || '', sig, secret)) {
+      return res.status(401).json({ error: 'Invalid Paystack signature' });
+    }
+    const event = req.body;
+    if (event?.event === 'charge.success' && event?.data?.reference) {
+      await settlePaymentIntent(event.data.reference, 'PAYSTACK');
+      logApiActivity('payment', 'paystack', '/webhook/charge.success', 200, true, `Settled ${event.data.reference}`);
+    }
+    res.json({ received: true });
+  } catch (err) {
+    logApiActivity('payment', 'paystack', '/webhook', 500, false, err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/wallet/transfer', requireAuth, (req, res) => {
+  const { recipientIdentifier, amount } = req.body || {};
+  const numAmount = Number(amount);
+  if (!recipientIdentifier || !Number.isFinite(numAmount) || numAmount < 1) {
+    return res.status(400).json({ error: 'Valid recipient and amount (>= GHS 1.00) are required.' });
+  }
+  const clean = String(recipientIdentifier).trim().toLowerCase();
+  const recipient = db.prepare('SELECT * FROM users WHERE lower(email) = ? OR lower(username) = ?').get(clean, clean);
+  if (!recipient) {
+    return res.status(404).json({ error: 'Recipient user not found on BOSS_BUNDLE.' });
+  }
+  if (recipient.id === req.user.id) {
+    return res.status(400).json({ error: 'Cannot transfer funds to yourself.' });
+  }
+
+  const sender = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  if (Number(sender.wallet_balance) < numAmount) {
+    return res.status(400).json({ error: 'Insufficient wallet balance for transfer.' });
+  }
+
+  const ref = generateCode('TRF-', 8);
+  const sBefore = Number(sender.wallet_balance);
+  const sAfter = Number((sBefore - numAmount).toFixed(2));
+  const rBefore = Number(recipient.wallet_balance);
+  const rAfter = Number((rBefore + numAmount).toFixed(2));
+
+  db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(sAfter, sender.id);
+  db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(rAfter, recipient.id);
+
+  recordTransaction({
+    userId: sender.id,
+    type: 'TRANSFER SENT',
+    source: 'WALLET',
+    amount: -numAmount,
+    balanceBefore: sBefore,
+    balanceAfter: sAfter,
+    reference: ref,
+    description: `Sent to ${recipient.username} (${recipient.email})`,
+  });
+  recordTransaction({
+    userId: recipient.id,
+    type: 'TRANSFER RECEIVED',
+    source: 'WALLET',
+    amount: numAmount,
+    balanceBefore: rBefore,
+    balanceAfter: rAfter,
+    reference: ref,
+    description: `Received from ${sender.username} (${sender.email})`,
+  });
+
+  res.json({ ok: true, reference: ref, walletBalance: sAfter });
+});
+
+// ==========================================
+// COMPLAINTS, REFERRALS & ROLE UPGRADE
+// ==========================================
+app.get('/api/complaints', requireAuth, (req, res) => {
+  const complaints = db.prepare('SELECT * FROM complaints WHERE user_id = ? ORDER BY id DESC').all(req.user.id);
+  res.json({
+    complaints,
+    summary: {
+      total: complaints.length,
+      resolving: complaints.filter((c) => c.status === 'Resolving').length,
+      resolved: complaints.filter((c) => c.status === 'Resolved').length,
+      cancelled: complaints.filter((c) => c.status === 'Cancelled').length,
+    },
+  });
+});
+
+app.post('/api/complaints', requireAuth, (req, res) => {
+  const { orderCode = '', subject, message } = req.body || {};
+  if (!subject || !message) {
+    return res.status(400).json({ error: 'Subject and complaint details are required.' });
+  }
+  const ticket = `TKT-${generateCode('', 8)}`;
+  db.prepare(
+    'INSERT INTO complaints (ticket_number, user_id, order_code, subject, message, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(ticket, req.user.id, orderCode, subject, message, 'Resolving', new Date().toISOString());
+
+  res.status(201).json({ ticketNumber: ticket });
+});
+
+app.get('/api/referrals', requireAuth, (req, res) => {
+  const referrals = db.prepare(
+    'SELECT id, username, first_name, last_name, role, created_at FROM users WHERE referred_by_user_id = ? ORDER BY id DESC'
+  ).all(req.user.id);
+
+  const bonuses = db.prepare(
+    "SELECT * FROM transactions WHERE user_id = ? AND type = 'REFERRAL BONUS' ORDER BY id DESC"
+  ).all(req.user.id);
+
+  const totalBonuses = bonuses.reduce((sum, b) => sum + Number(b.amount || 0), 0);
+
+  res.json({
+    referralCode: req.user.referral_code,
+    referrals,
+    bonuses,
+    summary: {
+      totalReferrals: referrals.length,
+      totalBonuses: Number(totalBonuses.toFixed(2)),
+      pendingBonuses: 0,
+    },
+  });
+});
+
+app.get('/api/role-upgrade', requireAuth, (req, res) => {
+  const requests = db.prepare('SELECT * FROM role_upgrade_requests WHERE user_id = ? ORDER BY id DESC').all(req.user.id);
+  res.json({ currentRole: req.user.role, storeAccess: Boolean(req.user.store_access), requests });
+});
+
+app.post('/api/role-upgrade', requireAuth, (req, res) => {
+  if (req.user.role !== 'user') {
+    return res.status(400).json({ error: 'You already have Agent or Super Admin privileges.' });
+  }
+  const pending = db.prepare("SELECT id FROM role_upgrade_requests WHERE user_id = ? AND status = 'Pending'").get(req.user.id);
+  if (pending) {
+    return res.status(409).json({ error: 'You already have a pending Agent upgrade request.' });
+  }
+
+  const { businessName, requestedStoreName = '', reason = '' } = req.body || {};
+  if (!businessName) {
+    return res.status(400).json({ error: 'Business or brand name is required.' });
+  }
+
+  const settings = getSettingsMap();
+  const autoApprove = settings.auto_approve_agent_upgrades === 'true';
+  const now = new Date().toISOString();
+
+  if (autoApprove) {
+    db.prepare("UPDATE users SET role = 'agent', store_access = 1, business_name = ? WHERE id = ?").run(businessName, req.user.id);
+    db.prepare(
+      "INSERT INTO role_upgrade_requests (user_id, business_name, requested_store_name, reason, status, admin_note, created_at) VALUES (?, ?, ?, ?, 'Approved', 'Auto-approved by platform settings', ?)"
+    ).run(req.user.id, businessName, requestedStoreName, reason, now);
+    return res.status(201).json({ approved: true, message: 'Congratulations! You are now an Agent with Store Access.' });
+  }
+
+  db.prepare(
+    "INSERT INTO role_upgrade_requests (user_id, business_name, requested_store_name, reason, status, created_at) VALUES (?, ?, ?, ?, 'Pending', ?)"
+  ).run(req.user.id, businessName, requestedStoreName, reason, now);
+
+  res.status(201).json({
+    approved: false,
+    message: 'Your Agent upgrade request has been submitted to the Super Admin for approval.',
+  });
+});
+
+// ==========================================
+// AGENT STORE, SUB-AGENTS & WITHDRAWALS
+// ==========================================
+const DEFAULT_STORE_PRICES = {
+  'MTN|1': 5.00,
+  'AT - iShare|2': 9.00,
+  'MTN|2': 10.00,
+  'AT - iShare|3': 14.00,
+  'MTN|3': 15.00,
+  'AT - iShare|4': 18.00,
+  'MTN|4': 20.00,
+  'AT - iShare|5': 21.00,
+  'MTN|5': 25.00,
+  'TELECEL|5': 25.00,
+  'MTN|6': 30.00,
+  'AT - iShare|8': 33.00,
+  'MTN|8': 36.00,
+  'AT - iShare|10': 42.00,
+  'TELECEL|10': 45.00,
+  'MTN|10': 45.00,
+  'AT - iShare|15': 63.00,
+  'TELECEL|15': 61.00,
+  'MTN|15': 65.00,
+  'TELECEL|20': 77.00,
+  'MTN|20': 85.00,
+  'TELECEL|25': 96.00,
+  'MTN|25': 105.00,
+  'TELECEL|30': 115.00,
+  'MTN|30': 125.00,
+  'MTN|40': 158.00,
+};
+
+function getDefaultStoreSalePrice(pkg) {
+  const key = `${pkg.network}|${pkg.volume_gb}`;
+  if (DEFAULT_STORE_PRICES[key]) return DEFAULT_STORE_PRICES[key];
+  const base = Number(pkg.base_price);
+  return Number(Math.ceil(base + Math.max(1.5, base * 0.08)).toFixed(2));
+}
+
+function ensureAgentStorePackages(storeId) {
+  const existingCount = db.prepare('SELECT COUNT(*) as c FROM store_packages WHERE store_id = ?').get(storeId).c;
+  if (existingCount > 0) return; // Don't re-add packages the agent intentionally deleted!
+  const packages = db.prepare('SELECT id, network, volume_gb, base_price FROM packages WHERE active = 1').all();
+  const insert = db.prepare(
+    'INSERT OR IGNORE INTO store_packages (store_id, package_id, sale_price, sub_agent_price, active) VALUES (?, ?, ?, NULL, 1)'
+  );
+  for (const p of packages) {
+    insert.run(storeId, p.id, getDefaultStoreSalePrice(p));
+  }
+}
+
+app.post('/api/agent/request-store-access', requireRole('agent'), (req, res) => {
+  if (req.user.store_access) {
+    return res.json({ ok: true, message: 'You already have Store Access.' });
+  }
+  const existing = db.prepare("SELECT id FROM role_upgrade_requests WHERE user_id = ? AND status = 'Pending'").get(req.user.id);
+  if (existing) {
+    return res.status(409).json({ error: 'Your Store Access request is already pending Super Admin approval.' });
+  }
+  const { businessName = req.user.business_name || req.user.username, requestedStoreName = '', reason = '' } = req.body || {};
+  db.prepare(
+    "INSERT INTO role_upgrade_requests (user_id, business_name, requested_store_name, reason, status, created_at) VALUES (?, ?, ?, ?, 'Pending', ?)"
+  ).run(req.user.id, businessName, requestedStoreName, reason || 'Agent requesting Store Access', new Date().toISOString());
+  res.status(201).json({ ok: true, message: 'Store Access request sent to Super Admin!' });
+});
+
+app.get('/api/agent/store', requireRole('agent', 'super_admin'), (req, res) => {
+  if (req.user.role === 'agent' && !req.user.store_access) {
+    return res.json({
+      storeAccess: false,
+      store: null,
+      message: 'Store access is controlled by the Super Admin. Request store access from Super Admin to launch your bundle site.',
+    });
+  }
+
+  const store = db.prepare('SELECT * FROM stores WHERE agent_id = ?').get(req.user.id);
+  if (!store) {
+    return res.json({ storeAccess: true, store: null, packages: [], recentEarnings: [] });
+  }
+
+  ensureAgentStorePackages(store.id);
+
+  const storePackages = db.prepare(`
+    SELECT sp.id as store_package_id, sp.package_id, sp.sale_price, sp.sub_agent_price, sp.active,
+           p.network, p.volume_gb, p.label, p.base_price
+    FROM store_packages sp
+    JOIN packages p ON p.id = sp.package_id
+    WHERE sp.store_id = ? AND p.active = 1
+    ORDER BY sp.sale_price ASC, p.sort_order ASC
+  `).all(store.id);
+
+  const catalogPackages = db.prepare('SELECT id, network, volume_gb, label, base_price FROM packages WHERE active = 1 ORDER BY sort_order ASC').all();
+
+  const recentEarnings = db.prepare(`
+    SELECT id, order_code, network, package_label, sale_price, base_price, agent_profit, status, created_at
+    FROM orders
+    WHERE store_id = ?
+    ORDER BY id DESC
+    LIMIT 30
+  `).all(store.id);
+
+  const totalEarnings = db.prepare(`
+    SELECT COALESCE(SUM(agent_profit), 0) as total
+    FROM orders
+    WHERE store_id = ? AND status != 'Failed'
+  `).get(store.id).total;
+
+  res.json({
+    storeAccess: true,
+    store,
+    recruitmentCode: req.user.referral_code,
+    packages: storePackages,
+    catalogPackages,
+    recentEarnings,
+    stats: {
+      totalPackages: storePackages.length,
+      activePackages: storePackages.filter((p) => p.active).length,
+      totalEarnings: Number((totalEarnings || 0).toFixed(2)),
+    },
+  });
+});
+
+app.post('/api/agent/store', requireRole('agent', 'super_admin'), (req, res) => {
+  if (req.user.role === 'agent' && !req.user.store_access) {
+    return res.status(403).json({ error: 'Super Admin has not granted Store Access to your account.' });
+  }
+
+  const {
+    storeName,
+    slug,
+    tagline,
+    description,
+    customDomain = '',
+    supportWhatsapp,
+    whatsappCommunityLink = '',
+    logoUrl = '',
+    announcement,
+    accentColor,
+  } = req.body || {};
+  if (!storeName) {
+    return res.status(400).json({ error: 'Store name is required.' });
+  }
+
+  const finalTagline = description ?? tagline ?? 'Fast Delivery';
+  const cleanSlug = slugify(slug || storeName);
+  const existing = db.prepare('SELECT * FROM stores WHERE agent_id = ?').get(req.user.id);
+  const settings = getSettingsMap();
+  const requireApproval = settings.require_store_approval === 'true' && req.user.role !== 'super_admin';
+
+  if (existing) {
+    const conflict = db.prepare('SELECT id FROM stores WHERE slug = ? AND id != ?').get(cleanSlug, existing.id);
+    if (conflict) return res.status(409).json({ error: 'This store URL slug is already taken.' });
+
+    db.prepare(
+      `UPDATE stores SET
+        store_name = ?, slug = ?, tagline = ?, custom_domain = ?,
+        support_whatsapp = ?, whatsapp_community_link = ?, logo_url = ?,
+        announcement = ?, accent_color = ?
+       WHERE id = ?`
+    ).run(
+      String(storeName).trim(),
+      cleanSlug,
+      finalTagline || existing.tagline,
+      customDomain ?? existing.custom_domain,
+      supportWhatsapp ?? existing.support_whatsapp,
+      whatsappCommunityLink ?? existing.whatsapp_community_link,
+      logoUrl !== undefined && logoUrl !== '' ? logoUrl : existing.logo_url,
+      announcement !== undefined ? announcement : existing.announcement,
+      accentColor || existing.accent_color,
+      existing.id
+    );
+    const updated = db.prepare('SELECT * FROM stores WHERE id = ?').get(existing.id);
+    return res.json({ store: updated });
+  }
+
+  const conflict = db.prepare('SELECT id FROM stores WHERE slug = ?').get(cleanSlug);
+  if (conflict) return res.status(409).json({ error: 'This store URL slug is already taken.' });
+
+  const buyCode = generateCode('', 8);
+  const info = db.prepare(
+    `INSERT INTO stores (
+      agent_id, store_name, slug, buy_code, tagline, custom_domain,
+      support_whatsapp, whatsapp_community_link, logo_url, announcement,
+      accent_color, status, admin_approved, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    req.user.id,
+    String(storeName).trim(),
+    cleanSlug,
+    buyCode,
+    finalTagline || 'Your personal data package store',
+    customDomain,
+    supportWhatsapp || req.user.whatsapp || req.user.phone || '',
+    whatsappCommunityLink,
+    logoUrl,
+    announcement || '',
+    accentColor || '#4f46e5',
+    requireApproval ? 'pending_approval' : 'active',
+    requireApproval ? 0 : 1,
+    new Date().toISOString()
+  );
+
+  ensureAgentStorePackages(info.lastInsertRowid);
+  const created = db.prepare('SELECT * FROM stores WHERE id = ?').get(info.lastInsertRowid);
+  res.status(201).json({ store: created });
+});
+
+app.put('/api/agent/store/announcement', requireRole('agent', 'super_admin'), (req, res) => {
+  const store = db.prepare('SELECT * FROM stores WHERE agent_id = ?').get(req.user.id);
+  if (!store) return res.status(404).json({ error: 'Create your store first.' });
+  const { announcement = '' } = req.body || {};
+  db.prepare('UPDATE stores SET announcement = ? WHERE id = ?').run(String(announcement), store.id);
+  res.json({ ok: true, announcement: String(announcement) });
+});
+
+app.post('/api/agent/store/packages', requireRole('agent', 'super_admin'), (req, res) => {
+  if (req.user.role === 'agent' && !req.user.store_access) {
+    return res.status(403).json({ error: 'Super Admin has not granted Store Access.' });
+  }
+  const store = db.prepare('SELECT * FROM stores WHERE agent_id = ?').get(req.user.id);
+  if (!store) return res.status(404).json({ error: 'Create your store first.' });
+
+  const { packageId, salePrice, subAgentPrice = null, active = true } = req.body || {};
+  const pkg = db.prepare('SELECT * FROM packages WHERE id = ? AND active = 1').get(packageId);
+  if (!pkg) return res.status(404).json({ error: 'Package not found.' });
+
+  const base = Number(pkg.base_price);
+  const maxMarkupPct = Number(getSettingsMap().max_agent_markup_pct || 100);
+  const maxAllowed = Number((base * (1 + maxMarkupPct / 100)).toFixed(2));
+  const price = Number(salePrice);
+  if (!Number.isFinite(price) || price < base) {
+    return res.status(400).json({ error: `Your price cannot be lower than base price (GHS ${base.toFixed(2)}).` });
+  }
+  if (price > maxAllowed) {
+    return res.status(400).json({ error: `Price exceeds Super Admin max markup (${maxMarkupPct}%).` });
+  }
+
+  db.prepare(
+    `INSERT INTO store_packages (store_id, package_id, sale_price, sub_agent_price, active)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(store_id, package_id) DO UPDATE SET
+       sale_price = excluded.sale_price,
+       sub_agent_price = excluded.sub_agent_price,
+       active = excluded.active`
+  ).run(store.id, pkg.id, Number(price.toFixed(2)), subAgentPrice ? Number(subAgentPrice) : null, active ? 1 : 0);
+
+  res.status(201).json({ ok: true });
+});
+
+app.put('/api/agent/store/packages/:packageId', requireRole('agent', 'super_admin'), (req, res) => {
+  if (req.user.role === 'agent' && !req.user.store_access) {
+    return res.status(403).json({ error: 'Super Admin has not granted Store Access.' });
+  }
+  const store = db.prepare('SELECT * FROM stores WHERE agent_id = ?').get(req.user.id);
+  if (!store) return res.status(404).json({ error: 'Store not found.' });
+
+  const pkg = db.prepare('SELECT base_price FROM packages WHERE id = ?').get(req.params.packageId);
+  if (!pkg) return res.status(404).json({ error: 'Package not found.' });
+
+  const { salePrice, subAgentPrice = null, active = true } = req.body || {};
+  const base = Number(pkg.base_price);
+  const maxMarkupPct = Number(getSettingsMap().max_agent_markup_pct || 100);
+  const maxAllowed = Number((base * (1 + maxMarkupPct / 100)).toFixed(2));
+  const price = Number(salePrice);
+
+  if (!Number.isFinite(price) || price < base) {
+    return res.status(400).json({ error: `Your price cannot be lower than base price (GHS ${base.toFixed(2)}).` });
+  }
+  if (price > maxAllowed) {
+    return res.status(400).json({ error: `Price exceeds Super Admin max markup (${maxMarkupPct}%).` });
+  }
+
+  db.prepare(
+    'UPDATE store_packages SET sale_price = ?, sub_agent_price = ?, active = ? WHERE store_id = ? AND package_id = ?'
+  ).run(Number(price.toFixed(2)), subAgentPrice ? Number(subAgentPrice) : null, active ? 1 : 0, store.id, req.params.packageId);
+
+  res.json({ ok: true });
+});
+
+app.delete('/api/agent/store/packages/:packageId', requireRole('agent', 'super_admin'), (req, res) => {
+  const store = db.prepare('SELECT * FROM stores WHERE agent_id = ?').get(req.user.id);
+  if (!store) return res.status(404).json({ error: 'Store not found.' });
+  db.prepare('DELETE FROM store_packages WHERE store_id = ? AND package_id = ?').run(store.id, req.params.packageId);
+  res.json({ ok: true });
+});
+
+app.put('/api/agent/store/packages', requireRole('agent', 'super_admin'), (req, res) => {
+  if (req.user.role === 'agent' && !req.user.store_access) {
+    return res.status(403).json({ error: 'Super Admin has not granted Store Access.' });
+  }
+  const store = db.prepare('SELECT * FROM stores WHERE agent_id = ?').get(req.user.id);
+  if (!store) return res.status(404).json({ error: 'Create your store first.' });
+
+  const { updates } = req.body || {};
+  if (!Array.isArray(updates)) return res.status(400).json({ error: 'updates array is required.' });
+
+  const maxMarkupPct = Number(getSettingsMap().max_agent_markup_pct || 100);
+  const updateStmt = db.prepare(
+    'UPDATE store_packages SET sale_price = ?, active = ? WHERE store_id = ? AND package_id = ?'
+  );
+
+  for (const item of updates) {
+    const pkg = db.prepare('SELECT base_price FROM packages WHERE id = ?').get(item.packageId);
+    if (!pkg) continue;
+    const base = Number(pkg.base_price);
+    const maxAllowed = Number((base * (1 + maxMarkupPct / 100)).toFixed(2));
+    const price = Number(item.salePrice);
+    if (!Number.isFinite(price) || price < base) {
+      return res.status(400).json({ error: `Sale price cannot be lower than platform base price (GHS ${base.toFixed(2)}).` });
+    }
+    if (price > maxAllowed) {
+      return res.status(400).json({ error: `Sale price exceeds Super Admin max markup limit of ${maxMarkupPct}% (max GHS ${maxAllowed.toFixed(2)}).` });
+    }
+    updateStmt.run(Number(price.toFixed(2)), item.active ? 1 : 0, store.id, item.packageId);
+  }
+
+  res.json({ ok: true });
+});
+
+app.get('/api/agent/sub-agents', requireRole('agent', 'super_admin'), (req, res) => {
+  const recruits = db.prepare(`
+    SELECT u.id, u.username, u.email, u.role, u.status, u.created_at,
+           s.store_name, s.slug,
+           (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id OR o.agent_id = u.id) as sales_count,
+           (SELECT COALESCE(SUM(o.sale_price), 0) FROM orders o WHERE o.user_id = u.id OR o.agent_id = u.id) as ghs_sold,
+           (SELECT MAX(o.created_at) FROM orders o WHERE o.user_id = u.id OR o.agent_id = u.id) as last_sale
+    FROM users u
+    LEFT JOIN stores s ON s.agent_id = u.id
+    WHERE u.referred_by_user_id = ?
+    ORDER BY u.id DESC
+  `).all(req.user.id);
+
+  res.json({
+    recruitmentCode: req.user.referral_code,
+    recruits,
+  });
+});
+
+app.get('/api/agent/withdrawals', requireRole('agent', 'super_admin'), (req, res) => {
+  const settings = getSettingsMap();
+  const maturityGoal = Number(settings.withdrawal_maturity_goal || 100);
+
+  const storeSales = db.prepare(`
+    SELECT order_code, network, package_label, agent_profit, status, created_at
+    FROM orders
+    WHERE agent_id = ? AND agent_profit > 0 AND status != 'Failed'
+    ORDER BY id DESC
+  `).all(req.user.id);
+
+  const totalStoreEarnings = storeSales.reduce((s, r) => s + Number(r.agent_profit || 0), 0);
+  const referralBonuses = db.prepare(
+    "SELECT COALESCE(SUM(amount), 0) as total FROM transactions WHERE user_id = ? AND type = 'REFERRAL BONUS'"
+  ).get(req.user.id).total;
+
+  const withdrawnRows = db.prepare(
+    "SELECT * FROM withdrawals WHERE agent_id = ? ORDER BY id DESC"
+  ).all(req.user.id);
+
+  const reservedOrPaid = withdrawnRows
+    .filter((w) => w.status !== 'Rejected')
+    .reduce((s, w) => s + Number(w.amount || 0), 0);
+
+  const totalEarned = Number((totalStoreEarnings + Number(referralBonuses || 0)).toFixed(2));
+  const availableEarnings = Math.max(0, Number((totalEarned - reservedOrPaid).toFixed(2)));
+  const progressPct = maturityGoal > 0 ? Math.min(100, Math.round((availableEarnings / maturityGoal) * 100)) : 100;
+
+  res.json({
+    availableEarnings,
+    withdrawalBalance: availableEarnings,
+    maturityGoal,
+    progressPct,
+    storeEarningsTotal: Number(totalStoreEarnings.toFixed(2)),
+    referralBonusesTotal: Number((referralBonuses || 0).toFixed(2)),
+    storeSales,
+    withdrawals: withdrawnRows,
+  });
+});
+
+app.post('/api/agent/withdrawals', requireRole('agent', 'super_admin'), (req, res) => {
+  const { withdrawalType = 'Mobile Money', momoNetwork = '', momoNumber = '', momoName = '', amount } = req.body || {};
+  const numAmount = Number(amount);
+  if (!Number.isFinite(numAmount) || numAmount <= 0) {
+    return res.status(400).json({ error: 'Enter a valid withdrawal amount.' });
+  }
+
+  const settings = getSettingsMap();
+  const maturityGoal = Number(settings.withdrawal_maturity_goal || 100);
+
+  const storeProfit = db.prepare("SELECT COALESCE(SUM(agent_profit), 0) as total FROM orders WHERE agent_id = ? AND status != 'Failed'").get(req.user.id).total;
+  const refBonuses = db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM transactions WHERE user_id = ? AND type = 'REFERRAL BONUS'").get(req.user.id).total;
+  const reserved = db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM withdrawals WHERE agent_id = ? AND status != 'Rejected'").get(req.user.id).total;
+  const available = Math.max(0, Number(storeProfit) + Number(refBonuses) - Number(reserved));
+
+  if (available < maturityGoal) {
+    return res.status(400).json({ error: `Maturity goal not reached. Minimum available balance required is GHS ${maturityGoal.toFixed(2)}.` });
+  }
+  if (numAmount > available) {
+    return res.status(400).json({ error: 'Requested amount exceeds available earnings.' });
+  }
+  if (withdrawalType === 'Mobile Money' && (!momoNetwork || !momoNumber)) {
+    return res.status(400).json({ error: 'Mobile Money network and number are required.' });
+  }
+
+  db.prepare(
+    "INSERT INTO withdrawals (agent_id, withdrawal_type, momo_network, momo_number, momo_name, amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'Pending', ?)"
+  ).run(req.user.id, withdrawalType, momoNetwork, momoNumber, momoName, Number(numAmount.toFixed(2)), new Date().toISOString());
+
+  res.status(201).json({ ok: true, message: 'Withdrawal request submitted for Super Admin processing.' });
+});
+
+// ==========================================
+// PUBLIC AGENT STOREFRONT (FOR BUYERS & NON-AGENTS)
+// ==========================================
+app.get('/api/public/store/:identifier', (req, res) => {
+  const { identifier } = req.params;
+  const store = db.prepare(`
+    SELECT s.*, u.status as agent_status, u.store_access, u.first_name, u.last_name
+    FROM stores s
+    JOIN users u ON u.id = s.agent_id
+    WHERE lower(s.slug) = lower(?) OR upper(s.buy_code) = upper(?)
+  `).get(identifier, identifier);
+
+  if (!store) {
+    return res.status(404).json({ error: 'Store not found.' });
+  }
+  if (store.agent_status !== 'active' || !store.store_access || !store.admin_approved || store.status !== 'active') {
+    return res.status(403).json({ error: 'This store is currently paused or awaiting Super Admin approval.' });
+  }
+
+  ensureAgentStorePackages(store.id);
+
+  const packages = db.prepare(`
+    SELECT p.id, p.network, p.volume_gb, p.label, sp.sale_price as price
+    FROM store_packages sp
+    JOIN packages p ON p.id = sp.package_id
+    WHERE sp.store_id = ? AND sp.active = 1 AND p.active = 1
+    ORDER BY p.sort_order ASC
+  `).all(store.id);
+
+  res.json({
+    store: {
+      id: store.id,
+      storeName: store.store_name,
+      slug: store.slug,
+      buyCode: store.buy_code,
+      tagline: store.tagline,
+      supportWhatsapp: store.support_whatsapp,
+      whatsappCommunityLink: store.whatsapp_community_link,
+      logoUrl: store.logo_url,
+      announcement: store.announcement,
+      accentColor: store.accent_color,
+      ownerName: `${store.first_name} ${store.last_name}`,
+    },
+    packages,
+    paymentGateways: getEnabledGatewaysPublic(),
+  });
+});
+
+app.post('/api/public/store/:identifier/checkout', async (req, res) => {
+  try {
+    const { identifier } = req.params;
+    const { packageId, beneficiaryPhone, buyerEmail, paymentMethod = 'paystack', callbackUrl } = req.body || {};
+
+    const store = db.prepare(`
+      SELECT s.*, u.status as agent_status, u.store_access
+      FROM stores s
+      JOIN users u ON u.id = s.agent_id
+      WHERE lower(s.slug) = lower(?) OR upper(s.buy_code) = upper(?)
+    `).get(identifier, identifier);
+
+    if (!store || store.agent_status !== 'active' || !store.store_access || !store.admin_approved || store.status !== 'active') {
+      return res.status(403).json({ error: 'This store is unavailable.' });
+    }
+
+    const phone = String(beneficiaryPhone || '').replace(/\D/g, '');
+    if (!/^\d{9,15}$/.test(phone)) {
+      return res.status(400).json({ error: 'Please enter a valid recipient phone number.' });
+    }
+
+    const storePkg = db.prepare(`
+      SELECT sp.sale_price, p.*
+      FROM store_packages sp
+      JOIN packages p ON p.id = sp.package_id
+      WHERE sp.store_id = ? AND sp.package_id = ? AND sp.active = 1 AND p.active = 1
+    `).get(store.id, packageId);
+
+    if (!storePkg) {
+      return res.status(404).json({ error: 'Selected package is not available in this store.' });
+    }
+
+    const authUser = getAuthUser(req);
+    const email = (authUser?.email || buyerEmail || '').trim();
+    if (!email && paymentMethod !== 'wallet') {
+      return res.status(400).json({ error: 'Email address is required for payment receipt.' });
+    }
+
+    const salePrice = Number(storePkg.sale_price);
+
+    if (paymentMethod === 'wallet') {
+      if (!authUser) return res.status(401).json({ error: 'Please log in to pay with wallet balance.' });
+      if (Number(authUser.wallet_balance) < salePrice) {
+        return res.status(400).json({ error: 'Insufficient wallet balance.' });
+      }
+      const before = Number(authUser.wallet_balance);
+      const after = Number((before - salePrice).toFixed(2));
+      db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, authUser.id);
+
+      const order = await createAndDispatchOrder({
+        userId: authUser.id,
+        buyerEmail: authUser.email,
+        storeId: store.id,
+        agentId: store.agent_id,
+        pkg: storePkg,
+        beneficiaryPhone: phone,
+        salePrice,
+        basePrice: Number(storePkg.base_price),
+        paymentMethod: 'wallet',
+        paymentReference: generateCode('WLT-', 8),
+      });
+
+      recordTransaction({
+        userId: authUser.id,
+        type: 'STORE PURCHASE',
+        source: 'WALLET',
+        amount: -salePrice,
+        balanceBefore: before,
+        balanceAfter: after,
+        orderCode: order.order_code,
+        description: `${store.store_name}: ${storePkg.network} ${storePkg.label} to ${phone}`,
+      });
+
+      return res.json({ paid: true, order, walletBalance: after });
+    }
+
+    const reference = `BB-STR-${generateCode('', 10)}`;
+    const metadata = {
+      buyerEmail: email,
+      storeId: store.id,
+      agentId: store.agent_id,
+      items: [{ packageId: storePkg.id, beneficiaryPhone: phone, salePrice }],
+    };
+
+    db.prepare(
+      'INSERT INTO payment_intents (reference, purpose, user_id, provider, amount, metadata_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(reference, 'bundle_checkout', authUser?.id || null, paymentMethod, salePrice, JSON.stringify(metadata), 'pending', new Date().toISOString());
+
+    const init = await initializePayment({
+      provider: paymentMethod,
+      email,
+      amount: salePrice,
+      reference,
+      callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/store/${store.slug}?payment_ref=${reference}`,
+      metadata,
+    });
+
+    res.json({ paid: false, amount: salePrice, ...init });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// SUPER ADMIN CONTROL CENTER
+// ==========================================
+app.get('/api/admin/overview', requireRole('super_admin'), (_req, res) => {
+  const settings = getSettingsMap();
+  const feePct = Number(settings.withdrawal_fee_pct || 0);
+
+  const orderStats = db.prepare(`
+    SELECT
+      COUNT(*) as totalOrders,
+      SUM(CASE WHEN status = 'Delivered' THEN 1 ELSE 0 END) as deliveredOrders,
+      SUM(CASE WHEN status IN ('Pending', 'Processing') THEN 1 ELSE 0 END) as pendingOrders,
+      COALESCE(SUM(CASE WHEN status != 'Failed' THEN sale_price ELSE 0 END), 0) as grossSales,
+      COALESCE(SUM(CASE WHEN status != 'Failed' THEN supplier_cost ELSE 0 END), 0) as supplierCost,
+      COALESCE(SUM(CASE WHEN status != 'Failed' THEN agent_profit ELSE 0 END), 0) as agentCommissions,
+      COALESCE(SUM(CASE WHEN status != 'Failed' THEN platform_profit ELSE 0 END), 0) as netPlatformProfit
+    FROM orders
+  `).get();
+
+  const afaRevenue = db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM afa_orders WHERE status != 'Cancelled'").get().total;
+  const paidWithdrawals = db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM withdrawals WHERE status = 'Paid'").get().total;
+  const withdrawalFees = Number(((Number(paidWithdrawals || 0) * feePct) / 100).toFixed(2));
+
+  const userStats = db.prepare(`
+    SELECT
+      COUNT(*) as totalUsers,
+      SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) as nonAgents,
+      SUM(CASE WHEN role = 'agent' THEN 1 ELSE 0 END) as agents,
+      COALESCE(SUM(wallet_balance), 0) as totalWalletFloat
+    FROM users WHERE role != 'super_admin'
+  `).get();
+
+  const activeStores = db.prepare("SELECT COUNT(*) as c FROM stores WHERE status = 'active' AND admin_approved = 1").get().c;
+  const pendingUpgrades = db.prepare("SELECT COUNT(*) as c FROM role_upgrade_requests WHERE status = 'Pending'").get().c;
+  const pendingWithdrawals = db.prepare("SELECT COUNT(*) as c FROM withdrawals WHERE status = 'Pending'").get().c;
+  const openComplaints = db.prepare("SELECT COUNT(*) as c FROM complaints WHERE status = 'Resolving'").get().c;
+  const pendingManualPayments = db.prepare("SELECT COUNT(*) as c FROM payment_intents WHERE provider = 'manual_momo' AND status = 'pending'").get().c;
+
+  const recentOrders = db.prepare('SELECT * FROM orders ORDER BY id DESC LIMIT 10').all();
+  const totalMonetization = Number((Number(orderStats.netPlatformProfit || 0) + Number(afaRevenue || 0) + withdrawalFees).toFixed(2));
+
+  res.json({
+    orders: {
+      total: orderStats.totalOrders || 0,
+      delivered: orderStats.deliveredOrders || 0,
+      pending: orderStats.pendingOrders || 0,
+      grossSales: Number((orderStats.grossSales || 0).toFixed(2)),
+      supplierCost: Number((orderStats.supplierCost || 0).toFixed(2)),
+      agentCommissions: Number((orderStats.agentCommissions || 0).toFixed(2)),
+      netPlatformProfit: Number((orderStats.netPlatformProfit || 0).toFixed(2)),
+    },
+    monetization: {
+      netPlatformProfit: Number((orderStats.netPlatformProfit || 0).toFixed(2)),
+      afaRevenue: Number((afaRevenue || 0).toFixed(2)),
+      withdrawalFees,
+      totalMonetization,
+      withdrawalFeePct: feePct,
+      agentUpgradeFee: Number(settings.agent_upgrade_fee || 0),
+    },
+    users: {
+      total: userStats.totalUsers || 0,
+      nonAgents: userStats.nonAgents || 0,
+      agents: userStats.agents || 0,
+      totalWalletFloat: Number((userStats.totalWalletFloat || 0).toFixed(2)),
+    },
+    queues: {
+      activeStores,
+      pendingUpgrades,
+      pendingWithdrawals,
+      openComplaints,
+      pendingManualPayments,
+    },
+    recentOrders,
+  });
+});
+
+app.get('/api/admin/users', requireRole('super_admin'), (_req, res) => {
+  const users = db.prepare(`
+    SELECT u.id, u.username, u.email, u.first_name, u.last_name, u.phone, u.business_name,
+           u.role, u.status, u.store_access, u.api_access, u.wallet_balance, u.created_at,
+           s.store_name, s.slug as store_slug, s.status as store_status,
+           (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) as order_count
+    FROM users u
+    LEFT JOIN stores s ON s.agent_id = u.id
+    ORDER BY u.id DESC
+  `).all();
+  res.json({ users: users.map((u) => ({ ...u, store_access: Boolean(u.store_access), api_access: Boolean(u.api_access) })) });
+});
+
+app.patch('/api/admin/users/:id', requireRole('super_admin'), (req, res) => {
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  const { role, status, storeAccess, apiAccess } = req.body || {};
+  const nextRole = role ?? target.role;
+  const nextStatus = status ?? target.status;
+  const nextStoreAccess = storeAccess !== undefined ? (storeAccess ? 1 : 0) : target.store_access;
+  const nextApiAccess = apiAccess !== undefined ? (apiAccess ? 1 : 0) : target.api_access;
+
+  db.prepare('UPDATE users SET role = ?, status = ?, store_access = ?, api_access = ? WHERE id = ?').run(
+    nextRole,
+    nextStatus,
+    nextStoreAccess,
+    nextApiAccess,
+    target.id
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/users/:id/wallet', requireRole('super_admin'), (req, res) => {
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  const { action = 'credit', amount, note = 'Super Admin adjustment' } = req.body || {};
+  const num = Number(amount);
+  if (!Number.isFinite(num) || num <= 0) {
+    return res.status(400).json({ error: 'Amount must be greater than zero.' });
+  }
+
+  const before = Number(target.wallet_balance);
+  const delta = action === 'debit' ? -num : num;
+  const after = Number((before + delta).toFixed(2));
+  if (after < 0) return res.status(400).json({ error: 'Cannot debit below GHS 0.00.' });
+
+  db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, target.id);
+  recordTransaction({
+    userId: target.id,
+    type: action === 'debit' ? 'ADMIN DEBIT' : 'ADMIN CREDIT',
+    source: 'SUPER ADMIN',
+    amount: delta,
+    balanceBefore: before,
+    balanceAfter: after,
+    description: note,
+  });
+
+  res.json({ ok: true, walletBalance: after });
+});
+
+app.get('/api/admin/role-upgrades', requireRole('super_admin'), (_req, res) => {
+  const requests = db.prepare(`
+    SELECT r.*, u.username, u.email, u.first_name, u.last_name, u.phone
+    FROM role_upgrade_requests r
+    JOIN users u ON u.id = r.user_id
+    ORDER BY r.id DESC
+  `).all();
+  res.json({ requests });
+});
+
+app.post('/api/admin/role-upgrades/:id/review', requireRole('super_admin'), (req, res) => {
+  const reqRow = db.prepare('SELECT * FROM role_upgrade_requests WHERE id = ?').get(req.params.id);
+  if (!reqRow) return res.status(404).json({ error: 'Request not found' });
+
+  const { decision, grantStoreAccess = true, grantApiAccess = false, adminNote = '' } = req.body || {};
+  if (!['Approved', 'Rejected'].includes(decision)) {
+    return res.status(400).json({ error: 'Decision must be Approved or Rejected.' });
+  }
+
+  db.prepare('UPDATE role_upgrade_requests SET status = ?, reviewed_by = ?, admin_note = ? WHERE id = ?').run(
+    decision,
+    req.user.id,
+    adminNote,
+    reqRow.id
+  );
+
+  if (decision === 'Approved') {
+    db.prepare("UPDATE users SET role = 'agent', store_access = ?, api_access = ?, business_name = ? WHERE id = ?").run(
+      grantStoreAccess ? 1 : 0,
+      grantApiAccess ? 1 : 0,
+      reqRow.business_name,
+      reqRow.user_id
+    );
+  }
+
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/stores', requireRole('super_admin'), (_req, res) => {
+  const stores = db.prepare(`
+    SELECT s.*, u.username, u.email, u.store_access, u.status as agent_status,
+           (SELECT COUNT(*) FROM orders o WHERE o.store_id = s.id) as total_orders,
+           (SELECT COALESCE(SUM(o.sale_price), 0) FROM orders o WHERE o.store_id = s.id) as gross_sales,
+           (SELECT COALESCE(SUM(o.agent_profit), 0) FROM orders o WHERE o.store_id = s.id) as agent_earnings
+    FROM stores s
+    JOIN users u ON u.id = s.agent_id
+    ORDER BY s.id DESC
+  `).all();
+  res.json({ stores });
+});
+
+app.patch('/api/admin/stores/:id', requireRole('super_admin'), (req, res) => {
+  const store = db.prepare('SELECT * FROM stores WHERE id = ?').get(req.params.id);
+  if (!store) return res.status(404).json({ error: 'Store not found' });
+
+  const { status, adminApproved } = req.body || {};
+  db.prepare('UPDATE stores SET status = ?, admin_approved = ? WHERE id = ?').run(
+    status ?? store.status,
+    adminApproved !== undefined ? (adminApproved ? 1 : 0) : store.admin_approved,
+    store.id
+  );
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/packages', requireRole('super_admin'), (_req, res) => {
+  const packages = db.prepare('SELECT * FROM packages ORDER BY sort_order ASC, id ASC').all();
+  res.json({ packages });
+});
+
+app.post('/api/admin/packages', requireRole('super_admin'), (req, res) => {
+  const { network, volumeGb, label, supplierCost, basePrice, nonAgentPrice } = req.body || {};
+  if (!network || !volumeGb || !basePrice || !nonAgentPrice) {
+    return res.status(400).json({ error: 'Network, volume, base price, and non-agent price are required.' });
+  }
+  const sCost = supplierCost !== undefined && supplierCost !== '' ? Number(supplierCost) : Number((Number(basePrice) * 0.92).toFixed(2));
+  const maxSort = db.prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM packages').get().m;
+  const info = db.prepare(
+    'INSERT INTO packages (network, volume_gb, label, supplier_cost, base_price, non_agent_price, active, sort_order) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
+  ).run(network, Number(volumeGb), label || `${volumeGb}GB`, sCost, Number(basePrice), Number(nonAgentPrice), maxSort + 1);
+  res.status(201).json({ id: info.lastInsertRowid });
+});
+
+app.patch('/api/admin/packages/:id', requireRole('super_admin'), (req, res) => {
+  const pkg = db.prepare('SELECT * FROM packages WHERE id = ?').get(req.params.id);
+  if (!pkg) return res.status(404).json({ error: 'Package not found' });
+  const { supplierCost, basePrice, nonAgentPrice, active } = req.body || {};
+  db.prepare('UPDATE packages SET supplier_cost = ?, base_price = ?, non_agent_price = ?, active = ? WHERE id = ?').run(
+    supplierCost !== undefined ? Number(supplierCost) : pkg.supplier_cost,
+    basePrice !== undefined ? Number(basePrice) : pkg.base_price,
+    nonAgentPrice !== undefined ? Number(nonAgentPrice) : pkg.non_agent_price,
+    active !== undefined ? (active ? 1 : 0) : pkg.active,
+    pkg.id
+  );
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/orders', requireRole('super_admin'), (req, res) => {
+  const { status = '', network = '' } = req.query;
+  let sql = `
+    SELECT o.*, u.email as user_email, u.username as user_name, s.store_name
+    FROM orders o
+    LEFT JOIN users u ON u.id = o.user_id
+    LEFT JOIN stores s ON s.id = o.store_id
+    WHERE 1=1
+  `;
+  const params = [];
+  if (status) {
+    sql += ' AND o.status = ?';
+    params.push(status);
+  }
+  if (network) {
+    sql += ' AND o.network = ?';
+    params.push(network);
+  }
+  sql += ' ORDER BY o.id DESC LIMIT 250';
+  const orders = db.prepare(sql).all(...params);
+  res.json({ orders });
+});
+
+app.patch('/api/admin/orders/:id', requireRole('super_admin'), (req, res) => {
+  const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  const { status, refundWallet = true } = req.body || {};
+  if (!['Pending', 'Processing', 'Delivered', 'Failed'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid status' });
+  }
+
+  // Refund wallet once if transitioning to Failed
+  if (status === 'Failed' && order.status !== 'Failed' && refundWallet && order.payment_method === 'wallet' && order.user_id) {
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(order.user_id);
+    if (user) {
+      const before = Number(user.wallet_balance);
+      const after = Number((before + Number(order.sale_price)).toFixed(2));
+      db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, user.id);
+      recordTransaction({
+        userId: user.id,
+        type: 'REFUND',
+        source: 'SUPER ADMIN',
+        amount: Number(order.sale_price),
+        balanceBefore: before,
+        balanceAfter: after,
+        orderCode: order.order_code,
+        description: `Refund for failed order ${order.order_code}`,
+      });
+    }
+  }
+
+  db.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?').run(status, new Date().toISOString(), order.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/orders/:id/dispatch', requireRole('super_admin'), async (req, res) => {
+  const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  const result = await dispatchOrderToSupplier(order);
+  db.prepare('UPDATE orders SET status = ?, fulfillment_source = ?, fulfillment_response = ?, updated_at = ? WHERE id = ?').run(
+    result.status,
+    result.source,
+    result.response,
+    new Date().toISOString(),
+    order.id
+  );
+  res.json({ ok: true, result });
+});
+
+app.get('/api/admin/afa-orders', requireRole('super_admin'), (_req, res) => {
+  const orders = db.prepare(`
+    SELECT a.*, u.email as user_email, u.username
+    FROM afa_orders a
+    JOIN users u ON u.id = a.user_id
+    ORDER BY a.id DESC
+  `).all();
+  res.json({ orders });
+});
+
+app.patch('/api/admin/afa-orders/:id', requireRole('super_admin'), (req, res) => {
+  const { status } = req.body || {};
+  db.prepare('UPDATE afa_orders SET status = ? WHERE id = ?').run(status, req.params.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/withdrawals', requireRole('super_admin'), (_req, res) => {
+  const withdrawals = db.prepare(`
+    SELECT w.*, u.username, u.email, u.first_name, u.last_name
+    FROM withdrawals w
+    JOIN users u ON u.id = w.agent_id
+    ORDER BY w.id DESC
+  `).all();
+  res.json({ withdrawals });
+});
+
+app.post('/api/admin/withdrawals/:id/review', requireRole('super_admin'), (req, res) => {
+  const w = db.prepare('SELECT * FROM withdrawals WHERE id = ?').get(req.params.id);
+  if (!w) return res.status(404).json({ error: 'Withdrawal not found' });
+
+  const { status, adminNote = '' } = req.body || {};
+  if (!['Approved', 'Paid', 'Rejected'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid status' });
+  }
+
+  // If Paid & Wallet Credit, credit agent wallet automatically
+  if (status === 'Paid' && w.status !== 'Paid' && w.withdrawal_type === 'Wallet Credit') {
+    const agent = db.prepare('SELECT * FROM users WHERE id = ?').get(w.agent_id);
+    if (agent) {
+      const before = Number(agent.wallet_balance);
+      const after = Number((before + Number(w.amount)).toFixed(2));
+      db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, agent.id);
+      recordTransaction({
+        userId: agent.id,
+        type: 'WITHDRAWAL',
+        source: 'SUPER ADMIN',
+        amount: Number(w.amount),
+        balanceBefore: before,
+        balanceAfter: after,
+        description: 'Agent reward earnings transferred to wallet',
+      });
+    }
+  }
+
+  db.prepare('UPDATE withdrawals SET status = ?, admin_note = ? WHERE id = ?').run(status, adminNote, w.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/complaints', requireRole('super_admin'), (_req, res) => {
+  const complaints = db.prepare(`
+    SELECT c.*, u.email as user_email, u.username
+    FROM complaints c
+    JOIN users u ON u.id = c.user_id
+    ORDER BY c.id DESC
+  `).all();
+  res.json({ complaints });
+});
+
+app.patch('/api/admin/complaints/:id', requireRole('super_admin'), (req, res) => {
+  const { status, adminReply = '' } = req.body || {};
+  db.prepare('UPDATE complaints SET status = ?, admin_reply = ? WHERE id = ?').run(status, adminReply, req.params.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/manual-payments', requireRole('super_admin'), (_req, res) => {
+  const intents = db.prepare(`
+    SELECT pi.*, u.email as user_email, u.username
+    FROM payment_intents pi
+    LEFT JOIN users u ON u.id = pi.user_id
+    WHERE pi.provider = 'manual_momo'
+    ORDER BY pi.id DESC
+    LIMIT 100
+  `).all();
+  res.json({ intents });
+});
+
+app.post('/api/admin/manual-payments/:reference/approve', requireRole('super_admin'), async (req, res) => {
+  try {
+    const result = await settlePaymentIntent(req.params.reference, 'MANUAL MOMO');
+    res.json({ ok: true, result });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// SUPER ADMIN INTEGRATIONS & SETTINGS HUB
+// ==========================================
+app.get('/api/admin/integrations', requireRole('super_admin'), (_req, res) => {
+  const gateways = db.prepare('SELECT * FROM payment_gateways ORDER BY id ASC').all().map((g) => ({
+    ...g,
+    enabled: Boolean(g.enabled),
+    config: JSON.parse(g.config_json || '{}'),
+  }));
+  const suppliers = db.prepare('SELECT * FROM supplier_apis ORDER BY id ASC').all().map((s) => ({
+    ...s,
+    enabled: Boolean(s.enabled),
+    network_map: JSON.parse(s.network_map_json || '{}'),
+  }));
+  const settings = getSettingsMap();
+  const logs = db.prepare('SELECT * FROM api_logs ORDER BY id DESC LIMIT 40').all();
+
+  res.json({ gateways, suppliers, settings, logs });
+});
+
+app.put('/api/admin/integrations/gateway/:provider', requireRole('super_admin'), (req, res) => {
+  const { provider } = req.params;
+  const existing = db.prepare('SELECT * FROM payment_gateways WHERE provider = ?').get(provider);
+  if (!existing) return res.status(404).json({ error: 'Payment gateway not found' });
+
+  const { enabled, mode, config } = req.body || {};
+  const mergedConfig = { ...JSON.parse(existing.config_json || '{}'), ...(config || {}) };
+
+  db.prepare('UPDATE payment_gateways SET enabled = ?, mode = ?, config_json = ?, updated_at = ? WHERE provider = ?').run(
+    enabled !== undefined ? (enabled ? 1 : 0) : existing.enabled,
+    mode || existing.mode,
+    JSON.stringify(mergedConfig),
+    new Date().toISOString(),
+    provider
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/integrations/gateway/:provider/test', requireRole('super_admin'), async (req, res) => {
+  const { provider } = req.params;
+  const gw = getGateway(provider);
+  if (!gw) return res.status(404).json({ error: 'Gateway not found' });
+
+  try {
+    if (provider === 'paystack') {
+      const secretKey = gw.config.secretKey;
+      if (!secretKey) {
+        return res.json({ ok: true, mode: 'sandbox', message: 'No Secret Key entered yet — running cleanly in Paystack Sandbox Mode.' });
+      }
+      const r = await fetch('https://api.paystack.co/bank?country=ghana', {
+        headers: { Authorization: `Bearer ${secretKey}` },
+      });
+      const data = await r.json();
+      logApiActivity('payment', 'paystack', '/bank?country=ghana', r.status, Boolean(data.status), data.message || 'Connection tested');
+      return res.json({
+        ok: Boolean(data.status),
+        message: data.status ? `Paystack Connected! (${data.data?.length || 0} Ghana banks reachable)` : data.message,
+      });
+    }
+
+    if (provider === 'flutterwave') {
+      const secretKey = gw.config.secretKey;
+      if (!secretKey) {
+        return res.json({ ok: true, mode: 'sandbox', message: 'No Secret Key entered yet — running in Flutterwave Sandbox Mode.' });
+      }
+      const r = await fetch('https://api.flutterwave.com/v3/banks/GH', {
+        headers: { Authorization: `Bearer ${secretKey}` },
+      });
+      const data = await r.json();
+      logApiActivity('payment', 'flutterwave', '/v3/banks/GH', r.status, data.status === 'success', data.message || 'Tested');
+      return res.json({ ok: data.status === 'success', message: data.message || 'Flutterwave test completed' });
+    }
+
+    res.json({ ok: true, message: `${gw.display_name} configuration saved and active.` });
+  } catch (err) {
+    logApiActivity('payment', provider, '/test', 500, false, err.message);
+    res.status(400).json({ ok: false, message: err.message });
+  }
+});
+
+app.post('/api/admin/integrations/supplier', requireRole('super_admin'), (req, res) => {
+  const {
+    name,
+    enabled = false,
+    baseUrl = '',
+    authType = 'bearer',
+    authHeaderName = 'Authorization',
+    apiKey = '',
+    apiSecret = '',
+    endpointPath = '/orders',
+    httpMethod = 'POST',
+    payloadTemplate = '{"network":"{{network_code}}","volume":"{{volume_gb}}","phone":"{{phone}}","reference":"{{reference}}"}',
+    networkMap = { 'AT - iShare': 'ishare', TELECEL: 'telecel', MTN: 'mtn', 'AT - BigTime': 'bigtime' },
+  } = req.body || {};
+
+  if (!name) return res.status(400).json({ error: 'Supplier API name is required.' });
+
+  const info = db.prepare(
+    `INSERT INTO supplier_apis (name, enabled, base_url, auth_type, auth_header_name, api_key, api_secret, endpoint_path, http_method, payload_template, network_map_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    name,
+    enabled ? 1 : 0,
+    baseUrl,
+    authType,
+    authHeaderName,
+    apiKey,
+    apiSecret,
+    endpointPath,
+    httpMethod,
+    payloadTemplate,
+    JSON.stringify(networkMap),
+    new Date().toISOString()
+  );
+
+  res.status(201).json({ id: info.lastInsertRowid });
+});
+
+app.put('/api/admin/integrations/supplier/:id', requireRole('super_admin'), (req, res) => {
+  const existing = db.prepare('SELECT * FROM supplier_apis WHERE id = ?').get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Supplier API not found' });
+
+  const b = req.body || {};
+  db.prepare(
+    `UPDATE supplier_apis SET
+      name = ?, enabled = ?, base_url = ?, auth_type = ?, auth_header_name = ?,
+      api_key = ?, api_secret = ?, endpoint_path = ?, http_method = ?,
+      payload_template = ?, network_map_json = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(
+    b.name ?? existing.name,
+    b.enabled !== undefined ? (b.enabled ? 1 : 0) : existing.enabled,
+    b.baseUrl ?? existing.base_url,
+    b.authType ?? existing.auth_type,
+    b.authHeaderName ?? existing.auth_header_name,
+    b.apiKey ?? existing.api_key,
+    b.apiSecret ?? existing.api_secret,
+    b.endpointPath ?? existing.endpoint_path,
+    b.httpMethod ?? existing.http_method,
+    b.payloadTemplate ?? existing.payload_template,
+    b.networkMap ? JSON.stringify(b.networkMap) : existing.network_map_json,
+    new Date().toISOString(),
+    existing.id
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/integrations/supplier/:id/test', requireRole('super_admin'), async (req, res) => {
+  const s = db.prepare('SELECT * FROM supplier_apis WHERE id = ?').get(req.params.id);
+  if (!s) return res.status(404).json({ error: 'Supplier API not found' });
+  if (!s.base_url) return res.status(400).json({ ok: false, message: 'Enter a Base URL first.' });
+
+  try {
+    const headers = {};
+    if (s.api_key) {
+      if (s.auth_type === 'bearer') headers['Authorization'] = `Bearer ${s.api_key}`;
+      else if (s.auth_type === 'x-api-key') headers['X-API-Key'] = s.api_key;
+      else headers[s.auth_header_name || 'Authorization'] = s.api_key;
+    }
+    const r = await fetch(s.base_url, { method: 'GET', headers });
+    const statusText = `HTTP ${r.status} (${r.ok ? 'Reachable' : 'Responded with error'})`;
+    db.prepare('UPDATE supplier_apis SET last_test_status = ?, last_test_at = ? WHERE id = ?').run(
+      statusText,
+      new Date().toISOString(),
+      s.id
+    );
+    logApiActivity('supplier', s.name, s.base_url, r.status, r.ok, statusText);
+    res.json({ ok: r.ok, status: r.status, message: statusText });
+  } catch (err) {
+    const msg = `Connection failed: ${err.message}`;
+    db.prepare('UPDATE supplier_apis SET last_test_status = ?, last_test_at = ? WHERE id = ?').run(
+      msg,
+      new Date().toISOString(),
+      s.id
+    );
+    logApiActivity('supplier', s.name, s.base_url, 0, false, msg);
+    res.json({ ok: false, message: msg });
+  }
+});
+
+app.put('/api/admin/settings', requireRole('super_admin'), (req, res) => {
+  const updates = req.body || {};
+  const upsert = db.prepare('INSERT INTO platform_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+  for (const [k, v] of Object.entries(updates)) {
+    upsert.run(k, String(v));
+  }
+  res.json({ ok: true, settings: getSettingsMap() });
+});
+
+// ==========================================
+// PROGRAMMATIC AGENT API (/api/v1/...)
+// ==========================================
+app.get('/api/v1/packages', (req, res) => {
+  const apiKey = req.headers['x-api-key'];
+  if (!apiKey) return res.status(401).json({ error: 'Missing X-API-Key header' });
+  const user = db.prepare("SELECT * FROM users WHERE api_key = ? AND status = 'active'").get(apiKey);
+  if (!user || (!user.api_access && user.role !== 'super_admin')) {
+    return res.status(403).json({ error: 'Invalid or unauthorized API key' });
+  }
+  const pkgs = db.prepare('SELECT id, network, volume_gb, label, base_price as price FROM packages WHERE active = 1').all();
+  res.json({ packages: pkgs });
+});
+
+app.post('/api/v1/orders', async (req, res) => {
+  const apiKey = req.headers['x-api-key'];
+  if (!apiKey) return res.status(401).json({ error: 'Missing X-API-Key header' });
+  const user = db.prepare("SELECT * FROM users WHERE api_key = ? AND status = 'active'").get(apiKey);
+  if (!user || (!user.api_access && user.role !== 'super_admin')) {
+    return res.status(403).json({ error: 'Invalid or unauthorized API key' });
+  }
+  const { packageId, beneficiaryPhone } = req.body || {};
+  const pkg = db.prepare('SELECT * FROM packages WHERE id = ? AND active = 1').get(packageId);
+  if (!pkg) return res.status(404).json({ error: 'Package not found' });
+
+  const price = Number(pkg.base_price);
+  if (Number(user.wallet_balance) < price) {
+    return res.status(400).json({ error: 'Insufficient wallet balance' });
+  }
+  const before = Number(user.wallet_balance);
+  const after = Number((before - price).toFixed(2));
+  db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, user.id);
+
+  const order = await createAndDispatchOrder({
+    userId: user.id,
+    buyerEmail: user.email,
+    pkg,
+    beneficiaryPhone: String(beneficiaryPhone || ''),
+    salePrice: price,
+    basePrice: price,
+    paymentMethod: 'wallet',
+    paymentReference: generateCode('API-', 8),
+  });
+  recordTransaction({
+    userId: user.id,
+    type: 'BUNDLE PURCHASE',
+    source: 'API',
+    amount: -price,
+    balanceBefore: before,
+    balanceAfter: after,
+    orderCode: order.order_code,
+    description: `API order: ${pkg.network} ${pkg.label} to ${beneficiaryPhone}`,
+  });
+
+  res.status(201).json({ order, walletBalance: after });
+});
+
+// Serve built frontend in production
+const distDir = path.join(__dirname, '..', 'dist');
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
+app.listen(PORT, () => {
+  console.log(`BOSS_BUNDLE server running on http://localhost:${PORT}`);
+});
