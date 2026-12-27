@@ -121,6 +121,18 @@ export function initDatabase() {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS agent_referral_codes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      created_by_user_id INTEGER NOT NULL,
+      note TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active',
+      used_by_user_id INTEGER,
+      used_at TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (created_by_user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS afa_orders (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       order_code TEXT UNIQUE NOT NULL,
@@ -343,8 +355,9 @@ function seedInitialData() {
     auto_approve_agent_upgrades: 'false',
     max_agent_markup_pct: '100',
     referral_bonus_amount: '5.00',
-    community_whatsapp_url: 'https://chat.whatsapp.com/',
-    support_phone: '',
+    community_whatsapp_url: 'https://wa.me/233536072060',
+    whatsapp_channel_phone: '0536072060',
+    support_phone: '0536072060',
     momo_network: 'MTN MoMo',
     momo_number: '',
     momo_account_name: '',
@@ -355,6 +368,14 @@ function seedInitialData() {
   for (const [k, v] of Object.entries(defaultSettings)) {
     upsertSetting.run(k, v);
   }
+
+  // Upgrade legacy placeholder WhatsApp channel/support settings to 0536072060
+  db.prepare(
+    "UPDATE platform_settings SET value = 'https://wa.me/233536072060' WHERE key = 'community_whatsapp_url' AND (value = '' OR value = 'https://chat.whatsapp.com/')"
+  ).run();
+  db.prepare(
+    "UPDATE platform_settings SET value = '0536072060' WHERE key IN ('support_phone', 'whatsapp_channel_phone') AND value IN ('', '0200000000')"
+  ).run();
 
   // 3. Seed payment gateways (Automatic Ghana MoMo via Paystack / Hubtel)
   const gatewayDefaults = [
