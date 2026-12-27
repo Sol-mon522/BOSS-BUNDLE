@@ -119,6 +119,9 @@ export function App() {
     amount: 0,
     provider: 'paystack',
   });
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [userNotifications, setUserNotifications] = useState<any[]>([]);
+  const [unreadNotifCount, setUnreadNotifCount] = useState(0);
 
   function navigate(path: string) {
     window.history.pushState({}, '', path);
@@ -138,6 +141,9 @@ export function App() {
       try {
         const me = await api<{ user: User }>('/api/auth/me');
         setUser(me.user);
+        const nf = await api<{ messages: any[]; unreadCount: number }>('/api/notifications').catch(() => ({ messages: [], unreadCount: 0 }));
+        setUserNotifications(nf.messages || []);
+        setUnreadNotifCount(Number(nf.unreadCount || 0));
       } catch {
         setToken(null);
         setUser(null);
@@ -435,10 +441,23 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => notify('No new notifications yet.')}
+              onClick={async () => {
+                setNotifOpen(true);
+                try {
+                  const nf = await api<{ messages: any[]; unreadCount: number }>('/api/notifications');
+                  setUserNotifications(nf.messages || []);
+                  setUnreadNotifCount(Number(nf.unreadCount || 0));
+                } catch {}
+              }}
+              title="Messages & Order Alerts"
               className="relative p-2 rounded-xl hover:bg-white/10 cursor-pointer"
             >
               <Bell className="w-4 h-4" />
+              {unreadNotifCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">
+                  {unreadNotifCount}
+                </span>
+              )}
             </button>
 
             <button
@@ -671,6 +690,66 @@ export function App() {
         isAuthenticated
         onClose={() => setTrackerOpen(false)}
       />
+
+      {notifOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className={`rounded-2xl max-w-lg w-full max-h-[80vh] overflow-y-auto shadow-2xl border p-5 space-y-4 ${tc.surfaceBg}`}>
+            <div className="flex items-center justify-between border-b pb-3 border-slate-200/20">
+              <div className="flex items-center gap-2 font-black text-base">
+                <Bell className="w-4 h-4 text-blue-500" />
+                <span>Messages &amp; Alerts ({userNotifications.length})</span>
+              </div>
+              <div className="flex items-center gap-2">
+                {unreadNotifCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await api('/api/notifications/read', { method: 'POST', body: JSON.stringify({}) }).catch(() => {});
+                      setUnreadNotifCount(0);
+                      setUserNotifications((prev) => prev.map((m) => ({ ...m, is_read: 1 })));
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-blue-600 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Mark all read
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setNotifOpen(false)}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-bold cursor-pointer ${tc.inputBg}`}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+
+            {userNotifications.length === 0 ? (
+              <p className={`text-xs text-center py-8 ${tc.mutedText}`}>
+                No notifications yet. Welcome messages, payment confirmations, and delivery updates will appear here as well as via Email, SMS, or WhatsApp.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {userNotifications.map((m) => (
+                  <div
+                    key={m.id}
+                    className={`p-3.5 rounded-xl border text-xs space-y-1 ${tc.subSurfaceBg} ${
+                      !m.is_read ? 'border-blue-500/60' : ''
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-extrabold">{m.subject || m.event_type}</span>
+                      <span className={`text-[10px] ${tc.mutedText}`}>
+                        {new Date(m.created_at).toLocaleString()}
+                      </span>
+                    </div>
+                    <p className="leading-relaxed opacity-90">{m.message}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
