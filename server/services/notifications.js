@@ -10,46 +10,76 @@ export function formatGhanaInternationalPhone(raw = '') {
   return digits;
 }
 
+function cleanApiKey(raw = '') {
+  return String(raw || '').replace(/^Bearer\s+/i, '').trim();
+}
+
 export function getMessagingConfig() {
   const s = getSettingsMap();
-  const emailProvider =
+  const emailApiKey = cleanApiKey(process.env.RESEND_API_KEY || process.env.BREVO_API_KEY || s.email_api_key || '');
+  const emailWebhookUrl = String(process.env.EMAIL_WEBHOOK_URL || s.email_webhook_url || '').trim();
+  const emailEnvSet = Boolean(String(process.env.RESEND_API_KEY || process.env.BREVO_API_KEY || process.env.EMAIL_WEBHOOK_URL || '').trim());
+
+  let emailProvider =
     process.env.EMAIL_PROVIDER ||
     (process.env.RESEND_API_KEY ? 'resend' : process.env.BREVO_API_KEY ? 'brevo' : process.env.EMAIL_WEBHOOK_URL ? 'webhook' : s.email_provider || 'disabled');
-  const emailApiKey = String(process.env.RESEND_API_KEY || process.env.BREVO_API_KEY || s.email_api_key || '').trim();
-  const emailFrom = String(process.env.EMAIL_FROM || s.email_from || 'BOSS_BUNDLE <no-reply@bossbundle.com>').trim();
-  const emailWebhookUrl = String(process.env.EMAIL_WEBHOOK_URL || s.email_webhook_url || '').trim();
 
-  const smsProvider =
-    process.env.SMS_PROVIDER ||
-    (process.env.ARKESEL_API_KEY ? 'arkesel' : process.env.MNOTIFY_API_KEY ? 'mnotify' : process.env.SMS_WEBHOOK_URL ? 'webhook' : s.sms_provider || 'disabled');
-  const smsApiKey = String(process.env.ARKESEL_API_KEY || process.env.MNOTIFY_API_KEY || s.sms_api_key || '').trim();
+  if (emailProvider === 'disabled') {
+    if (emailApiKey.startsWith('xkeysib-')) emailProvider = 'brevo';
+    else if (emailApiKey) emailProvider = 'resend';
+    else if (emailWebhookUrl) emailProvider = 'webhook';
+  }
+
+  let emailFrom = String(process.env.EMAIL_FROM || s.email_from || '').trim();
+  if (!emailFrom || (emailProvider === 'resend' && emailFrom === 'BOSS_BUNDLE <no-reply@bossbundle.com>')) {
+    emailFrom = emailProvider === 'resend' ? 'BOSS_BUNDLE <onboarding@resend.dev>' : 'BOSS_BUNDLE <no-reply@bossbundle.com>';
+  }
+
+  const smsApiKey = cleanApiKey(process.env.ARKESEL_API_KEY || process.env.MNOTIFY_API_KEY || s.sms_api_key || '');
   const smsSenderId = String(process.env.SMS_SENDER_ID || s.sms_sender_id || 'BOSSBUNDLE').trim().slice(0, 11);
   const smsWebhookUrl = String(process.env.SMS_WEBHOOK_URL || s.sms_webhook_url || '').trim();
+  const smsEnvSet = Boolean(String(process.env.ARKESEL_API_KEY || process.env.MNOTIFY_API_KEY || process.env.SMS_WEBHOOK_URL || '').trim());
 
-  const whatsappProvider =
+  let smsProvider =
+    process.env.SMS_PROVIDER ||
+    (process.env.ARKESEL_API_KEY ? 'arkesel' : process.env.MNOTIFY_API_KEY ? 'mnotify' : process.env.SMS_WEBHOOK_URL ? 'webhook' : s.sms_provider || 'disabled');
+  if (smsProvider === 'disabled') {
+    if (smsApiKey) smsProvider = 'arkesel';
+    else if (smsWebhookUrl) smsProvider = 'webhook';
+  }
+
+  const whatsappApiKey = cleanApiKey(process.env.WHATSAPP_TOKEN || s.whatsapp_api_key || '');
+  const whatsappPhoneNumberId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || s.whatsapp_phone_number_id || '').trim();
+  const whatsappInstanceId = String(process.env.WHATSAPP_INSTANCE_ID || s.whatsapp_instance_id || '').trim();
+  const whatsappWebhookUrl = String(process.env.WHATSAPP_WEBHOOK_URL || s.whatsapp_webhook_url || '').trim();
+  const whatsappEnvSet = Boolean(String(process.env.WHATSAPP_TOKEN || process.env.WHATSAPP_WEBHOOK_URL || '').trim());
+
+  let whatsappProvider =
     process.env.WHATSAPP_PROVIDER ||
     (process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID
       ? 'meta_cloud'
       : process.env.WHATSAPP_WEBHOOK_URL
         ? 'webhook'
         : s.whatsapp_provider || 'disabled');
-  const whatsappApiKey = String(process.env.WHATSAPP_TOKEN || s.whatsapp_api_key || '').trim();
-  const whatsappPhoneNumberId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || s.whatsapp_phone_number_id || '').trim();
-  const whatsappInstanceId = String(process.env.WHATSAPP_INSTANCE_ID || s.whatsapp_instance_id || '').trim();
-  const whatsappWebhookUrl = String(process.env.WHATSAPP_WEBHOOK_URL || s.whatsapp_webhook_url || '').trim();
+  if (whatsappProvider === 'disabled') {
+    if (whatsappApiKey && whatsappPhoneNumberId) whatsappProvider = 'meta_cloud';
+    else if (whatsappApiKey && whatsappInstanceId) whatsappProvider = 'ultramsg';
+    else if (whatsappWebhookUrl) whatsappProvider = 'webhook';
+  }
 
   return {
     emailEnabled: s.notify_email_enabled !== 'false',
     smsEnabled: s.notify_sms_enabled !== 'false',
     whatsappEnabled: s.notify_whatsapp_enabled !== 'false',
-    email: { provider: emailProvider, apiKey: emailApiKey, from: emailFrom, webhookUrl: emailWebhookUrl },
-    sms: { provider: smsProvider, apiKey: smsApiKey, senderId: smsSenderId, webhookUrl: smsWebhookUrl },
+    email: { provider: emailProvider, apiKey: emailApiKey, from: emailFrom, webhookUrl: emailWebhookUrl, envConfigured: emailEnvSet },
+    sms: { provider: smsProvider, apiKey: smsApiKey, senderId: smsSenderId, webhookUrl: smsWebhookUrl, envConfigured: smsEnvSet },
     whatsapp: {
       provider: whatsappProvider,
       apiKey: whatsappApiKey,
       phoneNumberId: whatsappPhoneNumberId,
       instanceId: whatsappInstanceId,
       webhookUrl: whatsappWebhookUrl,
+      envConfigured: whatsappEnvSet,
     },
     whatsappUpdatesPhone: s.whatsapp_channel_phone || s.support_phone || '0536072060',
   };
@@ -364,6 +394,7 @@ export async function notifyCustomerEvent(eventType, recipient = {}, data = {}) 
     try {
       const em = await sendEmailChannel(cfg.email, toEmail, content);
       results.email = em.status;
+      results.emailDetail = em.response;
       recordCustomerMessage({
         userId,
         recipientEmail: toEmail,
@@ -397,6 +428,7 @@ export async function notifyCustomerEvent(eventType, recipient = {}, data = {}) 
     try {
       const sm = await sendSmsChannel(cfg.sms, toPhone, content);
       results.sms = sm.status;
+      results.smsDetail = sm.response;
       recordCustomerMessage({
         userId,
         recipientPhone: toPhone,
@@ -430,6 +462,7 @@ export async function notifyCustomerEvent(eventType, recipient = {}, data = {}) 
     try {
       const wa = await sendWhatsappChannel(cfg.whatsapp, toWhatsapp, content);
       results.whatsapp = wa.status;
+      results.whatsappDetail = wa.response;
       recordCustomerMessage({
         userId,
         recipientPhone: toWhatsapp,
