@@ -1819,12 +1819,23 @@ export const AdminPortal: React.FC<{
             <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="font-bold text-base flex items-center gap-2 text-slate-900">
+                  <h3 className="font-bold text-base flex flex-wrap items-center gap-2 text-slate-900">
                     <Bell className="w-5 h-5 text-emerald-600" /> Customer Auto-Notifications (Email, SMS &amp; WhatsApp)
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Automatically messages customers on registration (Welcome), payment confirmation (Congratulations), bundle delivery, MTN approval wait, or refund.
+                    Automatically messages customers on registration (Welcome), payment confirmation (Congratulations), bundle delivery, MTN approval wait, or refund. Site In-App Bell is always active; paste an API key below for external Email, SMS, or WhatsApp.
                   </p>
+                  <div className="flex flex-wrap gap-2 mt-2 text-[11px] font-bold">
+                    <span className={`px-2.5 py-0.5 rounded-full ${integrations.messagingStatus?.emailConfigured ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>
+                      Email: {integrations.messagingStatus?.emailConfigured ? `Connected (${integrations.messagingStatus.emailProvider})` : 'Needs Resend/Brevo API Key'}
+                    </span>
+                    <span className={`px-2.5 py-0.5 rounded-full ${integrations.messagingStatus?.smsConfigured ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>
+                      SMS: {integrations.messagingStatus?.smsConfigured ? `Connected (${integrations.messagingStatus.smsProvider})` : 'Needs Arkesel/mNotify Key'}
+                    </span>
+                    <span className={`px-2.5 py-0.5 rounded-full ${integrations.messagingStatus?.whatsappConfigured ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>
+                      WhatsApp: {integrations.messagingStatus?.whatsappConfigured ? `Connected (${integrations.messagingStatus.whatsappProvider})` : 'Needs Meta/UltraMsg/Webhook'}
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -1872,7 +1883,7 @@ export const AdminPortal: React.FC<{
                     onChange={(e) =>
                       setIntegrations({ ...integrations, settings: { ...integrations.settings, email_from: e.target.value } })
                     }
-                    placeholder="From: BOSS_BUNDLE <no-reply@yourdomain.com>"
+                    placeholder="From: BOSS_BUNDLE <onboarding@resend.dev>"
                     className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-[11px]"
                   />
                   {integrations.settings.email_provider === 'webhook' && (
@@ -2052,11 +2063,22 @@ export const AdminPortal: React.FC<{
                     onClick={async () => {
                       setMsgTestSending(true);
                       try {
+                        // Auto-save any newly pasted keys before running the test
+                        await api('/api/admin/settings', {
+                          method: 'PUT',
+                          body: JSON.stringify(integrations.settings),
+                        });
                         const res = await api<any>('/api/admin/messaging/test', {
                           method: 'POST',
                           body: JSON.stringify({ email: msgTestEmail, phone: msgTestPhone, eventType: msgTestEvent }),
                         });
-                        notify(`Test sent -> Email: ${res.results?.email || 'skipped'}, SMS: ${res.results?.sms || 'skipped'}, WhatsApp: ${res.results?.whatsapp || 'skipped'}`);
+                        const hasFailure = ['email', 'sms', 'whatsapp'].some(
+                          (k) => res.results?.[k] === 'failed'
+                        );
+                        notify(
+                          `Saved & Tested -> Email: ${res.results?.email || 'skipped'}${res.results?.email === 'failed' && res.results?.emailDetail ? ` (${String(res.results.emailDetail).slice(0, 80)})` : ''}, SMS: ${res.results?.sms || 'skipped'}, WhatsApp: ${res.results?.whatsapp || 'skipped'}`,
+                          hasFailure
+                        );
                         loadAll();
                       } catch (err: any) {
                         notify(err.message, true);
@@ -2075,7 +2097,7 @@ export const AdminPortal: React.FC<{
                 <div className="overflow-x-auto border rounded-xl border-slate-200">
                   <table className="w-full text-[11px] text-left">
                     <thead className="bg-slate-50 text-slate-500 uppercase">
-                      <tr><th className="px-3 py-2">Time</th><th className="px-3 py-2">Event</th><th className="px-3 py-2">Channel</th><th className="px-3 py-2">Recipient</th><th className="px-3 py-2">Status</th><th className="px-3 py-2">Message</th></tr>
+                      <tr><th className="px-3 py-2">Time</th><th className="px-3 py-2">Event</th><th className="px-3 py-2">Channel</th><th className="px-3 py-2">Recipient</th><th className="px-3 py-2">Status</th><th className="px-3 py-2">Details / Provider Response</th></tr>
                     </thead>
                     <tbody>
                       {integrations.messageLogs.slice(0, 15).map((m: any) => (
@@ -2085,7 +2107,7 @@ export const AdminPortal: React.FC<{
                           <td className="px-3 py-2 uppercase font-bold">{m.channel} ({m.provider})</td>
                           <td className="px-3 py-2 font-mono">{m.recipient_email || m.recipient_phone}</td>
                           <td className={`px-3 py-2 font-bold ${m.status === 'sent' ? 'text-emerald-600' : m.status === 'failed' ? 'text-red-600' : 'text-amber-600'}`}>{m.status}</td>
-                          <td className="px-3 py-2 max-w-xs truncate">{m.message}</td>
+                          <td className="px-3 py-2 max-w-xs truncate" title={m.provider_response || m.message}>{m.provider_response || m.message}</td>
                         </tr>
                       ))}
                     </tbody>
