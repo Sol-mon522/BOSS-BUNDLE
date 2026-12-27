@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Wifi, Search, LayoutGrid, List, CheckCircle2, ShoppingCart } from 'lucide-react';
-import { DataPackage } from '../types';
+import { DataPackage, ThemeMode } from '../types';
 import { formatGHS } from '../lib/api';
+import { getThemeClasses } from '../lib/theme';
 import { NetworkBanner, getNetworkButtonClass } from './NetworkBadge';
 
 interface PackageGridProps {
@@ -9,6 +10,7 @@ interface PackageGridProps {
   onBuyNow: (pkg: DataPackage) => void;
   onAddToCart?: (pkg: DataPackage) => void;
   darkMode?: boolean;
+  theme?: ThemeMode;
   accentColor?: string;
 }
 
@@ -19,7 +21,11 @@ export const PackageGrid: React.FC<PackageGridProps> = ({
   onBuyNow,
   onAddToCart,
   darkMode = false,
+  theme,
 }) => {
+  const effectiveTheme: ThemeMode = theme || (darkMode ? 'black' : 'white');
+  const tc = getThemeClasses(effectiveTheme);
+  const isDarkSurface = tc.isDark;
   const [search, setSearch] = useState('');
   const [selectedNetwork, setSelectedNetwork] = useState('All');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
@@ -105,7 +111,7 @@ export const PackageGrid: React.FC<PackageGridProps> = ({
       </div>
 
       {filtered.length === 0 ? (
-        <div className={`rounded-2xl border p-10 text-center ${darkMode ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-white border-slate-200 text-slate-500'}`}>
+        <div className={`rounded-2xl border p-10 text-center ${tc.surfaceBg}`}>
           No data packages match your search.
         </div>
       ) : viewMode === 'grid' ? (
@@ -113,9 +119,7 @@ export const PackageGrid: React.FC<PackageGridProps> = ({
           {filtered.map((pkg) => (
             <div
               key={pkg.id}
-              className={`rounded-2xl border shadow-sm hover:shadow-lg transition-all duration-200 flex flex-col overflow-hidden ${
-                darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-100'
-              }`}
+              className={`rounded-2xl border shadow-sm hover:shadow-lg transition-all duration-200 flex flex-col overflow-hidden ${tc.surfaceBg}`}
             >
               <NetworkBanner network={pkg.network} />
 
@@ -124,14 +128,14 @@ export const PackageGrid: React.FC<PackageGridProps> = ({
                   {pkg.label} - {formatGHS(pkg.price)}
                 </span>
 
-                <div className={`text-3xl font-extrabold tracking-tight mb-1 ${darkMode ? 'text-white' : 'text-slate-900'}`}>
+                <div className={`text-3xl font-extrabold tracking-tight mb-1 ${isDarkSurface ? 'text-white' : 'text-slate-900'}`}>
                   {pkg.label}
                 </div>
-                <p className={`text-xs mb-5 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                <p className={`text-xs mb-5 ${tc.mutedText}`}>
                   Only {formatGHS(pkg.price)} - Valid forever
                 </p>
 
-                <ul className={`w-full space-y-2 text-xs mb-6 text-left max-w-[200px] mx-auto ${darkMode ? 'text-slate-300' : 'text-slate-600'}`}>
+                <ul className={`w-full space-y-2 text-xs mb-6 text-left max-w-[200px] mx-auto ${isDarkSurface ? 'text-slate-200' : 'text-slate-600'}`}>
                   <li className="flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
                     <span>No expiry date</span>
@@ -177,10 +181,10 @@ export const PackageGrid: React.FC<PackageGridProps> = ({
           ))}
         </div>
       ) : (
-        <div className={`rounded-2xl border overflow-hidden shadow-sm ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
+        <div className={`rounded-2xl border overflow-hidden shadow-sm ${tc.surfaceBg}`}>
           <div className="overflow-x-auto">
             <table className="w-full text-sm text-left">
-              <thead className={`text-xs uppercase ${darkMode ? 'bg-slate-900/50 text-slate-400' : 'bg-slate-50 text-slate-500'}`}>
+              <thead className={`text-xs uppercase ${tc.tableHeadBg}`}>
                 <tr>
                   <th className="px-5 py-3.5">Network</th>
                   <th className="px-5 py-3.5">Package</th>
@@ -189,9 +193,9 @@ export const PackageGrid: React.FC<PackageGridProps> = ({
                   <th className="px-5 py-3.5 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-700">
+              <tbody className={`divide-y ${tc.divider}`}>
                 {filtered.map((pkg) => (
-                  <tr key={pkg.id} className={darkMode ? 'hover:bg-slate-700/40' : 'hover:bg-slate-50/70'}>
+                  <tr key={pkg.id} className={tc.rowHover}>
                     <td className="px-5 py-3.5 font-semibold">{pkg.network}</td>
                     <td className="px-5 py-3.5 font-bold text-base">{pkg.label}</td>
                     <td className="px-5 py-3.5 text-emerald-600 font-medium">Valid forever</td>
