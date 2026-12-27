@@ -2548,20 +2548,41 @@ app.get('/api/admin/integrations', requireRole('super_admin'), (_req, res) => {
   const logs = db.prepare('SELECT * FROM api_logs ORDER BY id DESC LIMIT 40').all();
   const messageLogs = db.prepare("SELECT * FROM customer_messages WHERE channel != 'in_app' ORDER BY id DESC LIMIT 50").all();
   const msgCfg = getMessagingConfig();
+  const safeSettings = {
+    ...settings,
+    email_provider: msgCfg.email.provider,
+    email_from: msgCfg.email.from,
+    email_api_key: msgCfg.email.envConfigured ? `${msgCfg.email.apiKey.slice(0, 6)}••••••••` : settings.email_api_key || '',
+    sms_provider: msgCfg.sms.provider,
+    sms_api_key: msgCfg.sms.envConfigured ? `${msgCfg.sms.apiKey.slice(0, 6)}••••••••` : settings.sms_api_key || '',
+    whatsapp_provider: msgCfg.whatsapp.provider,
+    whatsapp_api_key: msgCfg.whatsapp.envConfigured ? `${msgCfg.whatsapp.apiKey.slice(0, 6)}••••••••` : settings.whatsapp_api_key || '',
+  };
 
   res.json({
     gateways,
     suppliers,
-    settings,
+    settings: safeSettings,
     logs,
     messageLogs,
     messagingStatus: {
       emailProvider: msgCfg.email.provider,
-      emailConfigured: Boolean(msgCfg.email.apiKey || msgCfg.email.webhookUrl),
+      emailConfigured: Boolean(
+        msgCfg.email.provider !== 'disabled' && (msgCfg.email.apiKey || msgCfg.email.webhookUrl)
+      ),
+      emailEnv: msgCfg.email.envConfigured,
       smsProvider: msgCfg.sms.provider,
-      smsConfigured: Boolean(msgCfg.sms.apiKey || msgCfg.sms.webhookUrl),
+      smsConfigured: Boolean(
+        msgCfg.sms.provider !== 'disabled' && (msgCfg.sms.apiKey || msgCfg.sms.webhookUrl)
+      ),
+      smsEnv: msgCfg.sms.envConfigured,
       whatsappProvider: msgCfg.whatsapp.provider,
-      whatsappConfigured: Boolean(msgCfg.whatsapp.apiKey || msgCfg.whatsapp.webhookUrl),
+      whatsappConfigured: Boolean(
+        msgCfg.whatsapp.provider !== 'disabled' &&
+          (msgCfg.whatsapp.webhookUrl ||
+            (msgCfg.whatsapp.apiKey && (msgCfg.whatsapp.phoneNumberId || msgCfg.whatsapp.instanceId)))
+      ),
+      whatsappEnv: msgCfg.whatsapp.envConfigured,
     },
   });
 });
@@ -2932,8 +2953,16 @@ app.post('/api/admin/integrations/supplier/:id/test-order', requireRole('super_a
 app.put('/api/admin/settings', requireRole('super_admin'), (req, res) => {
   const updates = req.body || {};
   const upsert = db.prepare('INSERT INTO platform_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
-  for (const [k, v] of Object.entries(updates)) {
-    upsert.run(k, String(v));
+  for (const [k, rawVal] of Object.entries(updates)) {
+    let val = String(rawVal ?? '');
+    if (['email_api_key', 'sms_api_key', 'whatsapp_api_key'].includes(k)) {
+      // Never overwrite existing DB value with masked placeholder
+      if (val.includes('••••')) continue;
+      val = val.replace(/^Bearer\s+/i, '').trim();
+    } else {
+      val = val.trim();
+    }
+    upsert.run(k, val);
   }
   res.json({ ok: true, settings: getSettingsMap() });
 });

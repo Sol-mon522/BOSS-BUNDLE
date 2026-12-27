@@ -382,7 +382,7 @@ function seedInitialData() {
     notify_whatsapp_enabled: 'true',
     email_provider: 'disabled',
     email_api_key: '',
-    email_from: 'BOSS_BUNDLE <no-reply@bossbundle.com>',
+    email_from: 'BOSS_BUNDLE <onboarding@resend.dev>',
     email_webhook_url: '',
     sms_provider: 'disabled',
     sms_api_key: '',
@@ -410,6 +410,9 @@ function seedInitialData() {
   ).run();
   db.prepare(
     "UPDATE platform_settings SET value = '0536072060' WHERE key IN ('support_phone', 'whatsapp_channel_phone') AND value IN ('', '0200000000')"
+  ).run();
+  db.prepare(
+    "UPDATE platform_settings SET value = 'BOSS_BUNDLE <onboarding@resend.dev>' WHERE key = 'email_from' AND value = 'BOSS_BUNDLE <no-reply@bossbundle.com>'"
   ).run();
 
   // 3. Seed payment gateways (Automatic Ghana MoMo via Paystack / Hubtel)
