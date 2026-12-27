@@ -71,6 +71,8 @@ export interface PublicConfig {
   afaPrice: number;
   maturityGoal: number;
   communityWhatsappUrl: string;
+  whatsappChannelUrl?: string;
+  whatsappChannelPhone?: string;
   supportPhone: string;
   momoSettings?: {
     network: string;

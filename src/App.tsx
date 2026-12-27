@@ -81,8 +81,10 @@ export function App() {
     siteName: 'BOSS_BUNDLE',
     afaPrice: 15,
     maturityGoal: 100,
-    communityWhatsappUrl: 'https://chat.whatsapp.com/',
-    supportPhone: '',
+    communityWhatsappUrl: 'https://wa.me/233536072060',
+    whatsappChannelUrl: 'https://wa.me/233536072060',
+    whatsappChannelPhone: '0536072060',
+    supportPhone: '0536072060',
     paymentGateways: [],
   });
   const [packages, setPackages] = useState<DataPackage[]>([]);
@@ -204,12 +206,20 @@ export function App() {
   if (!user) {
     const params = new URLSearchParams(window.location.search);
     const ref = params.get('ref') || '';
-    const isAgentPath = routePath === '/agent' || routePath === '/register-agent';
+    const isAgentPath =
+      routePath === '/agent' ||
+      routePath === '/register-agent' ||
+      params.get('role') === 'agent' ||
+      ref.trim().toUpperCase().startsWith('BB-AG-');
     const isDirectAuthPath = routePath === '/login' || routePath === '/register' || isAgentPath || Boolean(ref);
+    const whatsappUrl = config.whatsappChannelUrl || config.communityWhatsappUrl || 'https://wa.me/233536072060';
+    const whatsappPhone = config.whatsappChannelPhone || config.supportPhone || '0536072060';
 
     if (!showAuthScreen && !isDirectAuthPath) {
       return (
         <WelcomePage
+          whatsappUrl={whatsappUrl}
+          whatsappPhone={whatsappPhone}
           onJoinNow={(mode = 'register', type = 'user') => {
             setAuthInitialMode(mode);
             setAuthInitialType(type);
@@ -225,6 +235,8 @@ export function App() {
         initialMode={ref || isAgentPath ? 'register' : showAuthScreen ? authInitialMode : routePath === '/register' ? 'register' : 'login'}
         initialAccountType={isAgentPath ? 'agent' : showAuthScreen ? authInitialType : 'user'}
         referralCode={ref}
+        whatsappUrl={whatsappUrl}
+        whatsappPhone={whatsappPhone}
         onBackToWelcome={!isDirectAuthPath ? () => setShowAuthScreen(false) : undefined}
         onAuthenticated={(u) => {
           setUser(u);
@@ -345,13 +357,13 @@ export function App() {
         {/* Bottom Actions matching video */}
         <div className="p-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
           <a
-            href={config.communityWhatsappUrl}
+            href={config.whatsappChannelUrl || config.communityWhatsappUrl}
             target="_blank"
             rel="noreferrer"
             className="w-full py-2.5 px-3 rounded-xl bg-[#00a859] hover:bg-[#00944e] text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs"
           >
             <MessageCircle className="w-4 h-4 shrink-0" />
-            {!sidebarCollapsed && <span>Join Our Community</span>}
+            {!sidebarCollapsed && <span>Updates ({config.whatsappChannelPhone || config.supportPhone || '0536072060'})</span>}
           </a>
           <button
             type="button"
@@ -446,6 +458,7 @@ export function App() {
           {section === 'dashboard' && (
             <DashboardView
               user={user}
+              config={config}
               packages={packages}
               darkMode={darkMode}
               onBuyNow={(p) => setBuyPkg(p)}
