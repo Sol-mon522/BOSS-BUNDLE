@@ -29,6 +29,7 @@ import { PackageGrid } from '../components/PackageGrid';
 
 export const DashboardView: React.FC<{
   user: User;
+  config?: PublicConfig;
   packages: DataPackage[];
   darkMode: boolean;
   onBuyNow: (pkg: DataPackage) => void;
@@ -39,6 +40,7 @@ export const DashboardView: React.FC<{
   refreshTrigger: number;
 }> = ({
   user,
+  config,
   packages,
   darkMode,
   onBuyNow,
@@ -191,6 +193,30 @@ export const DashboardView: React.FC<{
 
   return (
     <div className="space-y-6">
+      <div className="rounded-2xl bg-gradient-to-r from-[#00a859] to-[#059669] p-4 sm:p-5 text-white shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+            <Wifi className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="font-extrabold text-sm">
+              BOSS_BUNDLE WhatsApp Updates Channel ({config?.whatsappChannelPhone || config?.supportPhone || '0536072060'})
+            </div>
+            <p className="text-xs text-white/90">
+              Join our official WhatsApp channel for price drops, network status alerts & platform updates.
+            </p>
+          </div>
+        </div>
+        <a
+          href={config?.whatsappChannelUrl || config?.communityWhatsappUrl || 'https://wa.me/233536072060'}
+          target="_blank"
+          rel="noreferrer"
+          className="px-4 py-2 rounded-xl bg-white text-emerald-700 hover:bg-emerald-50 font-extrabold text-xs shadow-xs whitespace-nowrap"
+        >
+          Open WhatsApp ({config?.whatsappChannelPhone || config?.supportPhone || '0536072060'})
+        </a>
+      </div>
+
       {/* Top 3 Summary Cards matching video */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         {/* Card 1: Today's Orders */}
@@ -1256,13 +1282,44 @@ export const ComplaintsView: React.FC<{
 };
 
 export const ReferralsView: React.FC<{ darkMode: boolean; onNotify: (msg: string) => void }> = ({ darkMode, onNotify }) => {
-  const [data, setData] = useState<any>({ referralCode: '', referrals: [], bonuses: [], summary: { totalReferrals: 0, totalBonuses: 0, pendingBonuses: 0 } });
+  const [data, setData] = useState<any>({
+    referralCode: '',
+    canGenerateAgentCodes: false,
+    generatedCodes: [],
+    referrals: [],
+    bonuses: [],
+    summary: { totalReferrals: 0, totalBonuses: 0, pendingBonuses: 0 },
+  });
+  const [note, setNote] = useState('');
+  const [generating, setGenerating] = useState(false);
+
+  async function loadReferrals() {
+    const res = await api<any>('/api/referrals');
+    setData(res);
+  }
 
   useEffect(() => {
-    api<any>('/api/referrals').then(setData).catch(() => {});
+    loadReferrals().catch(() => {});
   }, []);
 
-  const refLink = `${window.location.origin}/?ref=${data.referralCode}`;
+  async function handleGenerateAgentCode() {
+    setGenerating(true);
+    try {
+      const res = await api<any>('/api/referrals/generate', {
+        method: 'POST',
+        body: JSON.stringify({ note }),
+      });
+      setNote('');
+      onNotify(`Generated Agent Referral Code: ${res.referralCode}`);
+      loadReferrals();
+    } catch (err: any) {
+      onNotify(err.message);
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  const refLink = `${window.location.origin}/?ref=${data.referralCode}${data.canGenerateAgentCodes ? '&role=agent' : ''}`;
   const cardBg = darkMode ? 'bg-slate-800 border-slate-700 text-slate-100' : 'bg-white border-slate-100 text-slate-800';
 
   function copy(text: string) {
@@ -1276,7 +1333,7 @@ export const ReferralsView: React.FC<{ darkMode: boolean; onNotify: (msg: string
         <div className="w-11 h-11 rounded-xl bg-white/15 flex items-center justify-center"><Users className="w-5 h-5" /></div>
         <div>
           <h2 className="text-xl font-extrabold">Referral Dashboard</h2>
-          <p className="text-xs text-white/85">Track your referrals and watch your earnings grow</p>
+          <p className="text-xs text-white/85">Track your referrals and generate Agent referral codes right from the site</p>
         </div>
       </div>
 
@@ -1287,15 +1344,81 @@ export const ReferralsView: React.FC<{ darkMode: boolean; onNotify: (msg: string
       </div>
 
       <div className={`rounded-2xl border p-5 shadow-xs space-y-3 ${cardBg}`}>
-        <h3 className="font-bold text-sm">Your Referral Link</h3>
+        <h3 className="font-bold text-sm">Your Referral Code & Invite Link</h3>
         <div className="flex gap-2">
           <input readOnly value={data.referralCode} className="flex-1 px-3 py-2 rounded-xl border border-slate-200 font-mono text-xs bg-slate-50 text-slate-800" />
-          <button onClick={() => copy(data.referralCode)} className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"><Copy className="w-3.5 h-3.5" /> Copy</button>
+          <button onClick={() => copy(data.referralCode)} className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"><Copy className="w-3.5 h-3.5" /> Copy Code</button>
         </div>
         <div className="flex gap-2">
           <input readOnly value={refLink} className="flex-1 px-3 py-2 rounded-xl border border-slate-200 font-mono text-xs bg-slate-50 text-slate-800" />
-          <button onClick={() => copy(refLink)} className="px-4 py-2 rounded-xl bg-purple-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"><Copy className="w-3.5 h-3.5" /> Copy</button>
+          <button onClick={() => copy(refLink)} className="px-4 py-2 rounded-xl bg-purple-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"><Copy className="w-3.5 h-3.5" /> Copy Link</button>
         </div>
+      </div>
+
+      <div className={`rounded-2xl border p-5 shadow-xs space-y-3 ${cardBg}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-bold text-sm">Generate Agent Referral Codes</h3>
+            <p className="text-xs text-slate-500">
+              {data.canGenerateAgentCodes
+                ? 'Generate unique referral codes to give to new Agents so they can register on the login page.'
+                : 'Agent referral code generation unlocks automatically once your account is an Agent.'}
+            </p>
+          </div>
+        </div>
+
+        {data.canGenerateAgentCodes && (
+          <>
+            <div className="flex flex-wrap gap-2">
+              <input
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder="Optional label (e.g. New agent in Kumasi)"
+                className="flex-1 min-w-[200px] px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800"
+              />
+              <button
+                type="button"
+                disabled={generating}
+                onClick={handleGenerateAgentCode}
+                className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {generating ? 'Generating...' : 'Generate Agent Referral Code'}
+              </button>
+            </div>
+
+            {(data.generatedCodes || []).length > 0 && (
+              <div className="space-y-2 pt-2">
+                {data.generatedCodes.map((c: any) => {
+                  const directUrl = `${window.location.origin}/?ref=${c.code}&role=agent`;
+                  return (
+                    <div key={c.id} className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-800">
+                      <div>
+                        <span className="font-mono font-black text-purple-700">{c.code}</span>
+                        {c.note && <span className="ml-2 text-slate-500">({c.note})</span>}
+                        <span className={`ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold ${c.status === 'active' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'}`}>
+                          {c.status === 'used' ? `Used by @${c.used_by_username || 'agent'}` : c.status}
+                        </span>
+                      </div>
+                      <div className="flex gap-2">
+                        {c.status === 'active' && (
+                          <>
+                            <button onClick={() => copy(c.code)} className="px-3 py-1 rounded-lg bg-blue-600 text-white font-bold cursor-pointer">
+                              Copy Code
+                            </button>
+                            <button onClick={() => copy(directUrl)} className="px-3 py-1 rounded-lg bg-purple-600 text-white font-bold cursor-pointer">
+                              Copy Agent Link
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       <div className={`rounded-2xl border overflow-hidden shadow-xs ${cardBg}`}>

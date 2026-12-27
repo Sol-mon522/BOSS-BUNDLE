@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Shield, Wifi, ArrowRight, UserPlus, LogIn, Store, User as UserIcon } from 'lucide-react';
+import { Shield, Wifi, ArrowRight, UserPlus, LogIn, Store, User as UserIcon, KeyRound, MessageCircle } from 'lucide-react';
 import { api, setToken } from '../lib/api';
 import { User } from '../types';
 
@@ -10,6 +10,8 @@ interface AuthPageProps {
   initialMode?: 'login' | 'register';
   initialAccountType?: 'user' | 'agent';
   referralCode?: string;
+  whatsappUrl?: string;
+  whatsappPhone?: string;
 }
 
 export const AuthPage: React.FC<AuthPageProps> = ({
@@ -19,6 +21,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   initialMode = 'login',
   initialAccountType = 'user',
   referralCode = '',
+  whatsappUrl = 'https://wa.me/233536072060',
+  whatsappPhone = '0536072060',
 }) => {
   const [mode, setMode] = useState<'login' | 'register'>(initialMode);
   const [accountType, setAccountType] = useState<'user' | 'agent'>(initialAccountType);
@@ -222,8 +226,24 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                       />
                     </div>
                     <p className="col-span-2 text-[11px] text-purple-700">
-                      Agent store creation access is approved & controlled by the Super Admin.
+                      To register as an Agent, enter a Referral Code given to you by an existing Agent. Store access is approved by Super Admin.
                     </p>
+                    <div className="col-span-2">
+                      <label className="block text-xs font-bold text-purple-900 mb-1">
+                        Agent Referral Code (Required — from an existing Agent) *
+                      </label>
+                      <div className="relative">
+                        <KeyRound className="w-3.5 h-3.5 text-purple-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          required={accountType === 'agent'}
+                          value={refCode}
+                          onChange={(e) => setRefCode(e.target.value.toUpperCase())}
+                          placeholder="e.g. BB-AG-XXXXXX"
+                          className="w-full pl-9 pr-3 py-2 rounded-xl border border-purple-300 bg-white text-xs font-mono font-bold uppercase focus:outline-none focus:ring-2 focus:ring-purple-500"
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
               </>
@@ -255,14 +275,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({
               />
             </div>
 
-            {mode === 'register' && (
+            {mode === 'register' && accountType === 'user' && (
               <div>
                 <label className="block text-xs font-semibold text-slate-600 mb-1">Referral Code (Optional)</label>
                 <input
                   type="text"
                   value={refCode}
-                  onChange={(e) => setRefCode(e.target.value)}
-                  placeholder="Enter agent referral code"
+                  onChange={(e) => setRefCode(e.target.value.toUpperCase())}
+                  placeholder="Enter agent referral code (optional)"
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
               </div>
@@ -290,19 +310,50 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             </button>
 
             {mode === 'login' && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('register');
-                  setAccountType('agent');
-                  setError('');
-                }}
-                className="w-full py-2.5 rounded-xl border border-purple-200 bg-purple-50/70 hover:bg-purple-100 text-purple-700 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Store className="w-3.5 h-3.5" />
-                Register as an Agent & Launch Your Store
-              </button>
+              <div className="p-3.5 rounded-2xl border border-purple-200 bg-purple-50/70 space-y-2.5">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold text-purple-900">
+                  <Store className="w-4 h-4 text-purple-600" />
+                  <span>Want to Register as an Agent?</span>
+                </div>
+                <p className="text-[11px] text-purple-800">
+                  Enter the referral code given to you by an existing Agent to create your Agent account.
+                </p>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={refCode}
+                    onChange={(e) => setRefCode(e.target.value.toUpperCase())}
+                    placeholder="Agent Referral Code (e.g. BB-AG-...)"
+                    className="flex-1 px-3 py-2 rounded-xl border border-purple-200 bg-white text-xs font-mono font-bold uppercase focus:outline-none focus:ring-2 focus:ring-purple-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!refCode.trim()) {
+                        setError('Enter the Agent Referral Code given to you by an old Agent first.');
+                        return;
+                      }
+                      setMode('register');
+                      setAccountType('agent');
+                      setError('');
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs whitespace-nowrap cursor-pointer"
+                  >
+                    Join as Agent
+                  </button>
+                </div>
+              </div>
             )}
+
+            <a
+              href={whatsappUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="w-full py-2.5 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-bold text-xs flex items-center justify-center gap-2 transition"
+            >
+              <MessageCircle className="w-4 h-4 text-emerald-600" />
+              <span>Join WhatsApp Updates Channel ({whatsappPhone})</span>
+            </a>
 
             <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
               <span className="flex items-center gap-1">

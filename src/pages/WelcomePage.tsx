@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, ChevronLeft, ChevronRight, Shield, Store, Wifi, Zap } from 'lucide-react';
+import { ArrowRight, ChevronLeft, ChevronRight, MessageCircle, Shield, Store, Wifi, Zap } from 'lucide-react';
 
 interface WelcomePageProps {
   onJoinNow: (mode?: 'login' | 'register', accountType?: 'user' | 'agent') => void;
   onGoAdmin: () => void;
+  whatsappUrl?: string;
+  whatsappPhone?: string;
 }
 
 const SLIDES = [
@@ -24,7 +26,12 @@ const SLIDES = [
   },
 ];
 
-export const WelcomePage: React.FC<WelcomePageProps> = ({ onJoinNow, onGoAdmin }) => {
+export const WelcomePage: React.FC<WelcomePageProps> = ({
+  onJoinNow,
+  onGoAdmin,
+  whatsappUrl = 'https://wa.me/233536072060',
+  whatsappPhone = '0536072060',
+}) => {
   const [activeIndex, setActiveIndex] = useState(0);
 
   useEffect(() => {
@@ -139,6 +146,18 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({ onJoinNow, onGoAdmin }
             <span>Non-Expiry Bundles</span>
             <span>•</span>
             <span>Paystack & Mobile Money Ready</span>
+          </div>
+
+          <div className="pt-1 flex justify-center">
+            <a
+              href={whatsappUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-xs font-bold backdrop-blur-md transition"
+            >
+              <MessageCircle className="w-4 h-4 text-emerald-300" />
+              Official WhatsApp Updates Channel ({whatsappPhone})
+            </a>
           </div>
         </div>
       </main>

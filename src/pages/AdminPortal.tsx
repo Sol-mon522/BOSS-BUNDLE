@@ -51,6 +51,9 @@ export const AdminPortal: React.FC<{
   const [overview, setOverview] = useState<any>(null);
   const [users, setUsers] = useState<any[]>([]);
   const [upgrades, setUpgrades] = useState<any[]>([]);
+  const [adminReferralCodes, setAdminReferralCodes] = useState<any[]>([]);
+  const [newRefNote, setNewRefNote] = useState('');
+  const [generatingRef, setGeneratingRef] = useState(false);
   const [stores, setStores] = useState<any[]>([]);
   const [packages, setPackages] = useState<any[]>([]);
   const [orders, setOrders] = useState<any[]>([]);
@@ -102,7 +105,7 @@ export const AdminPortal: React.FC<{
 
   async function loadAll() {
     if (!currentUser || currentUser.role !== 'super_admin') return;
-    const [ov, us, up, st, pk, or, afa, mp, wd, cp, ig, nf] = await Promise.all([
+    const [ov, us, up, st, pk, or, afa, mp, wd, cp, ig, nf, rc] = await Promise.all([
       api('/api/admin/overview'),
       api<any>('/api/admin/users'),
       api<any>('/api/admin/role-upgrades'),
@@ -115,6 +118,7 @@ export const AdminPortal: React.FC<{
       api<any>('/api/admin/complaints'),
       api('/api/admin/integrations'),
       api<any>('/api/admin/notifications').catch(() => ({ notifications: [] })),
+      api<any>('/api/admin/referral-codes').catch(() => ({ codes: [] })),
     ]);
     setOverview(ov);
     setUsers(us.users);
@@ -123,6 +127,7 @@ export const AdminPortal: React.FC<{
     setPackages(pk.packages);
     setOrders(or.orders);
     setNotifications(nf?.notifications || ov?.notifications || []);
+    setAdminReferralCodes(rc?.codes || []);
     setAfaOrders(afa.orders);
     setManualPayments(mp.intents);
     setWithdrawals(wd.withdrawals);
@@ -895,6 +900,72 @@ export const AdminPortal: React.FC<{
               </div>
             )}
 
+            <div className="bg-white rounded-2xl border border-purple-200 p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-bold text-sm text-purple-900">Agent Referral Code Generator</h3>
+                  <p className="text-xs text-slate-500">
+                    New agents require a referral code from an existing agent (or Super Admin starter code). Generate & share codes below.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    value={newRefNote}
+                    onChange={(e) => setNewRefNote(e.target.value)}
+                    placeholder="Optional note (e.g. Starter agent)"
+                    className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs"
+                  />
+                  <button
+                    disabled={generatingRef}
+                    onClick={async () => {
+                      setGeneratingRef(true);
+                      try {
+                        const res = await api<any>('/api/admin/referral-codes', {
+                          method: 'POST',
+                          body: JSON.stringify({ note: newRefNote }),
+                        });
+                        setNewRefNote('');
+                        notify(`Generated Agent Referral Code: ${res.referralCode}`);
+                        loadAll();
+                      } catch (err: any) {
+                        notify(err.message, true);
+                      } finally {
+                        setGeneratingRef(false);
+                      }
+                    }}
+                    className="px-4 py-1.5 rounded-xl bg-purple-600 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {generatingRef ? 'Generating...' : '+ Generate Agent Code'}
+                  </button>
+                </div>
+              </div>
+
+              {adminReferralCodes.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2">
+                  {adminReferralCodes.slice(0, 12).map((c: any) => (
+                    <div key={c.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs">
+                      <div>
+                        <span className="font-mono font-black text-purple-700">{c.code}</span>
+                        <span className="ml-2 text-slate-500">by @{c.creator_username}</span>
+                        {c.note && <span className="ml-1 text-slate-400">({c.note})</span>}
+                        <span className={`ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold ${c.status === 'active' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'}`}>
+                          {c.status === 'used' ? `Used by @${c.used_by_username}` : c.status}
+                        </span>
+                      </div>
+                      {c.status === 'active' && (
+                        <button
+                          onClick={() => copyLink(c.code)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-bold cursor-pointer"
+                        >
+                          Copy
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
               <div className="p-4 border-b border-slate-100 font-bold text-sm">All Users & Agents</div>
               <div className="overflow-x-auto">
@@ -1373,7 +1444,7 @@ export const AdminPortal: React.FC<{
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold mb-1">Community WhatsApp URL</label>
+                  <label className="block font-semibold mb-1">WhatsApp Updates Channel URL / Number (0536072060)</label>
                   <input
                     value={integrations.settings.community_whatsapp_url}
                     onChange={(e) => setIntegrations({ ...integrations, settings: { ...integrations.settings, community_whatsapp_url: e.target.value } })}

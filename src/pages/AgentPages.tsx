@@ -968,13 +968,37 @@ export const MyStoreView: React.FC<{
 };
 
 export const SubAgentsView: React.FC<{ darkMode: boolean; onNotify: (msg: string) => void }> = ({ darkMode, onNotify }) => {
-  const [data, setData] = useState<any>({ recruitmentCode: '', recruits: [] });
+  const [data, setData] = useState<any>({ recruitmentCode: '', generatedCodes: [], recruits: [] });
+  const [note, setNote] = useState('');
+  const [generating, setGenerating] = useState(false);
+
+  async function loadSubAgents() {
+    const res = await api('/api/agent/sub-agents');
+    setData(res);
+  }
 
   useEffect(() => {
-    api('/api/agent/sub-agents').then(setData).catch(() => {});
+    loadSubAgents().catch(() => {});
   }, []);
 
-  const link = `${window.location.origin}/?ref=${data.recruitmentCode}`;
+  async function handleGenerateCode() {
+    setGenerating(true);
+    try {
+      const res = await api<any>('/api/referrals/generate', {
+        method: 'POST',
+        body: JSON.stringify({ note }),
+      });
+      setNote('');
+      onNotify(`Generated Agent Referral Code: ${res.referralCode}`);
+      loadSubAgents();
+    } catch (err: any) {
+      onNotify(err.message);
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  const link = `${window.location.origin}/?ref=${data.recruitmentCode}&role=agent`;
   const cardBg = darkMode ? 'bg-slate-800 border-slate-700 text-slate-100' : 'bg-white border-slate-100 text-slate-800';
 
   return (
@@ -982,22 +1006,82 @@ export const SubAgentsView: React.FC<{ darkMode: boolean; onNotify: (msg: string
       <div className="bg-gradient-to-r from-[#2563eb] via-[#4f46e5] to-[#7c3aed] rounded-2xl p-6 text-white flex items-center gap-3.5 shadow-md">
         <Users className="w-6 h-6" />
         <div>
-          <h2 className="text-xl font-extrabold">Sub-agents</h2>
-          <p className="text-xs text-white/85">Recruit and track your sub-agent sales network</p>
+          <h2 className="text-xl font-extrabold">Sub-agents & Agent Invites</h2>
+          <p className="text-xs text-white/85">Generate referral codes for new agents and track your network</p>
         </div>
       </div>
 
-      <div className={`rounded-2xl border p-5 shadow-xs space-y-2 ${cardBg}`}>
-        <h3 className="font-bold text-sm">Recruitment Link</h3>
-        <p className="text-xs text-slate-400">Share this link with recruits. Super Admin controls store & role approvals.</p>
-        <div className="flex gap-2">
-          <input readOnly value={link} className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-xs bg-slate-50 text-slate-800" />
-          <button
-            onClick={() => { navigator.clipboard.writeText(link); onNotify('Recruitment link copied!'); }}
-            className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold cursor-pointer"
-          >
-            Copy
-          </button>
+      <div className={`rounded-2xl border p-5 shadow-xs space-y-4 ${cardBg}`}>
+        <div>
+          <h3 className="font-bold text-sm">Generate Agent Referral Code</h3>
+          <p className="text-xs text-slate-400">New agents need a referral code from an existing agent to register. Generate one or share your link below.</p>
+          <div className="flex flex-wrap gap-2 mt-2.5">
+            <input
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Optional note (e.g. Recruit name)"
+              className="flex-1 min-w-[200px] px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white text-slate-800"
+            />
+            <button
+              type="button"
+              disabled={generating}
+              onClick={handleGenerateCode}
+              className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+            >
+              {generating ? 'Generating...' : '+ Generate Agent Referral Code'}
+            </button>
+          </div>
+        </div>
+
+        {(data.generatedCodes || []).length > 0 && (
+          <div className="space-y-2 pt-2 border-t border-slate-100">
+            <div className="text-xs font-bold text-slate-500">Generated Invite Codes</div>
+            {data.generatedCodes.map((c: any) => {
+              const inviteUrl = `${window.location.origin}/?ref=${c.code}&role=agent`;
+              return (
+                <div key={c.id} className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-800">
+                  <div>
+                    <span className="font-mono font-black text-purple-700">{c.code}</span>
+                    {c.note && <span className="ml-2 text-slate-500">({c.note})</span>}
+                    <span className={`ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold ${c.status === 'active' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'}`}>
+                      {c.status === 'used' ? `Used by @${c.used_by_username || 'agent'}` : c.status}
+                    </span>
+                  </div>
+                  {c.status === 'active' && (
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => { navigator.clipboard.writeText(c.code); onNotify(`Copied code ${c.code}`); }}
+                        className="px-3 py-1 rounded-lg bg-blue-600 text-white font-bold cursor-pointer"
+                      >
+                        Copy Code
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { navigator.clipboard.writeText(inviteUrl); onNotify('Agent invite link copied!'); }}
+                        className="px-3 py-1 rounded-lg bg-purple-600 text-white font-bold cursor-pointer"
+                      >
+                        Copy Link
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="pt-2 border-t border-slate-100 space-y-2">
+          <h3 className="font-bold text-sm">Your Permanent Recruitment Link</h3>
+          <div className="flex gap-2">
+            <input readOnly value={link} className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-xs bg-slate-50 text-slate-800" />
+            <button
+              onClick={() => { navigator.clipboard.writeText(link); onNotify('Recruitment link copied!'); }}
+              className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold cursor-pointer"
+            >
+              Copy
+            </button>
+          </div>
         </div>
       </div>
 
