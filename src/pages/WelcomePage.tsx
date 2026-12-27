@@ -1,11 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, ChevronLeft, ChevronRight, MessageCircle, Shield, Store, Wifi, Zap } from 'lucide-react';
+import { ArrowRight, ChevronLeft, ChevronRight, MessageCircle, Search, Shield, Store, Wifi, Zap } from 'lucide-react';
+import { ThemeMode } from '../types';
+import { TopTickerBar } from '../components/TopTickerBar';
+import { ThemeSwitcher } from '../components/ThemeSwitcher';
+import { OrderTrackerModal } from '../components/OrderTracker';
 
 interface WelcomePageProps {
   onJoinNow: (mode?: 'login' | 'register', accountType?: 'user' | 'agent') => void;
   onGoAdmin: () => void;
   whatsappUrl?: string;
   whatsappPhone?: string;
+  tickerText?: string;
+  theme?: ThemeMode;
+  onChangeTheme?: (t: ThemeMode) => void;
 }
 
 const SLIDES = [
@@ -31,8 +38,12 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({
   onGoAdmin,
   whatsappUrl = 'https://wa.me/233536072060',
   whatsappPhone = '0536072060',
+  tickerText,
+  theme = 'white',
+  onChangeTheme,
 }) => {
   const [activeIndex, setActiveIndex] = useState(0);
+  const [trackerOpen, setTrackerOpen] = useState(false);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -46,6 +57,10 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({
 
   return (
     <div className="relative min-h-screen w-full overflow-hidden bg-slate-950 text-white flex flex-col justify-between">
+      <div className="relative z-30">
+        <TopTickerBar text={tickerText} onOpenUpdatesUrl={whatsappUrl} />
+      </div>
+
       {/* Full-Screen Slideshow Background */}
       <div className="absolute inset-0 z-0">
         {SLIDES.map((slide, idx) => (
@@ -79,7 +94,16 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          {onChangeTheme && <ThemeSwitcher theme={theme} onChange={onChangeTheme} compact />}
+          <button
+            type="button"
+            onClick={() => setTrackerOpen(true)}
+            className="px-3.5 py-2 rounded-xl bg-blue-600/90 hover:bg-blue-600 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+          >
+            <Search className="w-3.5 h-3.5" />
+            Track Order
+          </button>
           <button
             type="button"
             onClick={() => onJoinNow('login', 'user')}
@@ -197,6 +221,12 @@ export const WelcomePage: React.FC<WelcomePageProps> = ({
           </button>
         </div>
       </footer>
+
+      <OrderTrackerModal
+        open={trackerOpen}
+        theme={theme}
+        onClose={() => setTrackerOpen(false)}
+      />
     </div>
   );
 };

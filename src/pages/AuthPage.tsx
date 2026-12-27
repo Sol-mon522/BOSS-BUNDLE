@@ -1,7 +1,11 @@
 import React, { useState } from 'react';
-import { Shield, Wifi, ArrowRight, UserPlus, LogIn, Store, User as UserIcon, KeyRound, MessageCircle } from 'lucide-react';
+import { Shield, Wifi, ArrowRight, UserPlus, LogIn, Store, User as UserIcon, KeyRound, MessageCircle, Search } from 'lucide-react';
 import { api, setToken } from '../lib/api';
-import { User } from '../types';
+import { ThemeMode, User } from '../types';
+import { getThemeClasses } from '../lib/theme';
+import { TopTickerBar } from '../components/TopTickerBar';
+import { ThemeSwitcher } from '../components/ThemeSwitcher';
+import { OrderTrackerModal } from '../components/OrderTracker';
 
 interface AuthPageProps {
   onAuthenticated: (user: User) => void;
@@ -12,6 +16,9 @@ interface AuthPageProps {
   referralCode?: string;
   whatsappUrl?: string;
   whatsappPhone?: string;
+  tickerText?: string;
+  theme?: ThemeMode;
+  onChangeTheme?: (t: ThemeMode) => void;
 }
 
 export const AuthPage: React.FC<AuthPageProps> = ({
@@ -23,6 +30,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   referralCode = '',
   whatsappUrl = 'https://wa.me/233536072060',
   whatsappPhone = '0536072060',
+  tickerText,
+  theme = 'white',
+  onChangeTheme,
 }) => {
   const [mode, setMode] = useState<'login' | 'register'>(initialMode);
   const [accountType, setAccountType] = useState<'user' | 'agent'>(initialAccountType);
@@ -37,6 +47,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const [refCode, setRefCode] = useState(referralCode);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [trackerOpen, setTrackerOpen] = useState(false);
+  const tc = getThemeClasses(theme);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -77,19 +89,34 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   }
 
   return (
-    <div className="min-h-screen bg-[#f4f6fb] flex flex-col justify-center items-center p-4">
-      <div className="w-full max-w-md">
+    <div className={`min-h-screen flex flex-col transition-colors duration-200 ${tc.pageBg}`}>
+      <TopTickerBar text={tickerText} onOpenUpdatesUrl={whatsappUrl} />
+
+      <div className="flex-1 flex flex-col justify-center items-center p-4">
+        <div className="w-full max-w-md mb-4 flex flex-wrap items-center justify-between gap-2">
+          {onChangeTheme ? <ThemeSwitcher theme={theme} onChange={onChangeTheme} /> : <span />}
+          <button
+            type="button"
+            onClick={() => setTrackerOpen(true)}
+            className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+          >
+            <Search className="w-3.5 h-3.5" />
+            Track Any Order
+          </button>
+        </div>
+
+        <div className="w-full max-w-md">
         <div className="flex items-center justify-center gap-3 mb-6">
           <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#2563eb] to-[#6366f1] flex items-center justify-center text-white font-black text-lg shadow-lg">
             BB
           </div>
           <div>
-            <h1 className="text-2xl font-black tracking-tight text-slate-900">BOSS_BUNDLE</h1>
-            <p className="text-xs text-slate-500 font-medium">Fast Data Bundles & Agent Storefront Platform</p>
+            <h1 className="text-2xl font-black tracking-tight">BOSS_BUNDLE</h1>
+            <p className={`text-xs font-medium ${tc.mutedText}`}>Fast Data Bundles &amp; Agent Storefront Platform</p>
           </div>
         </div>
 
-        <div className="bg-white rounded-3xl shadow-xl border border-slate-200/80 overflow-hidden">
+        <div className="bg-white text-slate-900 rounded-3xl shadow-xl border border-slate-200/80 overflow-hidden">
           <div className="grid grid-cols-2 border-b border-slate-100 bg-slate-50/70 p-1.5 gap-1.5">
             <button
               type="button"
@@ -388,6 +415,13 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           </button>
         </div>
       </div>
+      </div>
+
+      <OrderTrackerModal
+        open={trackerOpen}
+        theme={theme}
+        onClose={() => setTrackerOpen(false)}
+      />
     </div>
   );
 };

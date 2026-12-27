@@ -1481,6 +1481,15 @@ export const AdminPortal: React.FC<{
                     className="w-full px-3 py-2 rounded-xl border border-slate-200"
                   />
                 </div>
+                <div className="md:col-span-3">
+                  <label className="block font-semibold mb-1">Top Scrolling Announcement Ticker (Shown on all pages)</label>
+                  <input
+                    value={integrations.settings.ticker_text || ''}
+                    onChange={(e) => setIntegrations({ ...integrations, settings: { ...integrations.settings, ticker_text: e.target.value } })}
+                    placeholder="Welcome to BOSS_BUNDLE! Fast non-expiry bundles, instant MoMo checkout & live order tracking..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                  />
+                </div>
               </div>
               <button
                 onClick={() => saveSettings(integrations.settings)}

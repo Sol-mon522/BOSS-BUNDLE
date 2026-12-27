@@ -1,8 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Store, ArrowLeft, Smartphone, CreditCard, Wallet, X, CheckCircle2, Loader2 } from 'lucide-react';
-import { DataPackage, PaymentGatewayPublic, User } from '../types';
+import { Store, ArrowLeft, Smartphone, CreditCard, Wallet, X, CheckCircle2, Loader2, Search } from 'lucide-react';
+import { DataPackage, PaymentGatewayPublic, ThemeMode, User } from '../types';
 import { api, formatGHS } from '../lib/api';
+import { getThemeClasses } from '../lib/theme';
 import { PackageGrid } from '../components/PackageGrid';
+import { TopTickerBar } from '../components/TopTickerBar';
+import { ThemeSwitcher } from '../components/ThemeSwitcher';
+import { OrderTrackerModal } from '../components/OrderTracker';
 
 function inferStoreMomoNetwork(phone: string, pkgNetwork?: string): string {
   const digits = phone.replace(/\D/g, '');
@@ -17,8 +21,20 @@ function inferStoreMomoNetwork(phone: string, pkgNetwork?: string): string {
 export const StorefrontPage: React.FC<{
   identifier: string;
   currentUser: User | null;
+  theme?: ThemeMode;
+  onChangeTheme?: (t: ThemeMode) => void;
+  tickerText?: string;
+  whatsappUrl?: string;
   onExit: () => void;
-}> = ({ identifier, currentUser, onExit }) => {
+}> = ({
+  identifier,
+  currentUser,
+  theme = 'white',
+  onChangeTheme,
+  tickerText,
+  whatsappUrl = 'https://wa.me/233536072060',
+  onExit,
+}) => {
   const [store, setStore] = useState<any>(null);
   const [packages, setPackages] = useState<DataPackage[]>([]);
   const [gateways, setGateways] = useState<PaymentGatewayPublic[]>([]);
@@ -37,6 +53,8 @@ export const StorefrontPage: React.FC<{
   const [submittingOtp, setSubmittingOtp] = useState(false);
   const [promptInfo, setPromptInfo] = useState<{ reference: string; text: string; requiresOtp?: boolean; authorizationUrl?: string } | null>(null);
   const [showAnnouncement, setShowAnnouncement] = useState(true);
+  const [trackerOpen, setTrackerOpen] = useState(false);
+  const tc = getThemeClasses(theme);
 
   useEffect(() => {
     api<any>(`/api/public/store/${encodeURIComponent(identifier)}`)
@@ -180,9 +198,11 @@ export const StorefrontPage: React.FC<{
   }
 
   return (
-    <div className="min-h-screen bg-[#f4f6fb]">
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-6xl mx-auto px-4 py-3.5 flex items-center justify-between">
+    <div className={`min-h-screen transition-colors duration-200 ${tc.pageBg}`}>
+      <TopTickerBar text={tickerText} onOpenUpdatesUrl={whatsappUrl} />
+
+      <header className={`border-b sticky top-0 z-30 backdrop-blur-xs ${tc.headerBg}`}>
+        <div className="max-w-6xl mx-auto px-4 py-3.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3">
             {store.logoUrl ? (
               <img src={store.logoUrl} alt={store.storeName} className="w-10 h-10 rounded-xl object-cover border border-slate-200" />
@@ -195,11 +215,19 @@ export const StorefrontPage: React.FC<{
               </div>
             )}
             <div>
-              <h1 className="font-extrabold text-base text-slate-900">{store.storeName}</h1>
-              <p className="text-[11px] text-slate-500">Powered by BOSS_BUNDLE • Code: {store.buyCode}</p>
+              <h1 className="font-extrabold text-base">{store.storeName}</h1>
+              <p className={`text-[11px] ${tc.mutedText}`}>Powered by BOSS_BUNDLE • Code: {store.buyCode}</p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {onChangeTheme && <ThemeSwitcher theme={theme} onChange={onChangeTheme} compact />}
+            <button
+              type="button"
+              onClick={() => setTrackerOpen(true)}
+              className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Search className="w-3.5 h-3.5" /> Track Order
+            </button>
             {store.supportWhatsapp && (
               <a
                 href={store.supportWhatsapp.startsWith('http') ? store.supportWhatsapp : `https://wa.me/${store.supportWhatsapp.replace(/\D/g, '')}`}
@@ -210,7 +238,7 @@ export const StorefrontPage: React.FC<{
                 WhatsApp Support
               </a>
             )}
-            <button onClick={onExit} className="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 cursor-pointer">
+            <button onClick={onExit} className={`px-3.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer ${tc.inputBg}`}>
               <ArrowLeft className="w-3.5 h-3.5" /> BOSS_BUNDLE Home
             </button>
           </div>
@@ -257,12 +285,19 @@ export const StorefrontPage: React.FC<{
           )}
         </div>
 
-        <PackageGrid packages={packages} onBuyNow={(p) => setSelectedPkg(p)} />
+        <PackageGrid packages={packages} theme={theme} darkMode={tc.isDark} onBuyNow={(p) => setSelectedPkg(p)} />
       </main>
+
+      <OrderTrackerModal
+        open={trackerOpen}
+        theme={theme}
+        isAuthenticated={Boolean(currentUser)}
+        onClose={() => setTrackerOpen(false)}
+      />
 
       {selectedPkg && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
+          <div className="bg-white text-slate-900 rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
             <div className="bg-gradient-to-r from-[#2563eb] to-[#4f46e5] p-5 text-white flex items-center justify-between">
               <div>
                 <p className="text-xs text-white/80">{selectedPkg.network} • Instant MoMo Checkout</p>
