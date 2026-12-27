@@ -121,6 +121,23 @@ export function initDatabase() {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS customer_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER,
+      recipient_email TEXT DEFAULT '',
+      recipient_phone TEXT DEFAULT '',
+      event_type TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      subject TEXT DEFAULT '',
+      message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued',
+      provider TEXT DEFAULT '',
+      provider_response TEXT DEFAULT '',
+      order_code TEXT DEFAULT '',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS agent_referral_codes (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       code TEXT UNIQUE NOT NULL,
@@ -360,6 +377,22 @@ function seedInitialData() {
     support_phone: '0536072060',
     ticker_text:
       "🔥 WELCOME TO BOSS_BUNDLE — GHANA'S #1 INSTANT NON-EXPIRY DATA PLUG! ⚡ Fast MTN, Telecel & AirtelTigo Bundles at Unbeatable Prices • 💳 Pay Directly Per Order via Paystack MoMo Prompt (No Wallet Funding Needed!) • 🛡️ Auto-Retry & 100% Paystack Refund Guarantee • 📦 Track Any Order Live Anytime • 📢 Official WhatsApp Updates: 0536072060",
+    notify_email_enabled: 'true',
+    notify_sms_enabled: 'true',
+    notify_whatsapp_enabled: 'true',
+    email_provider: 'disabled',
+    email_api_key: '',
+    email_from: 'BOSS_BUNDLE <no-reply@bossbundle.com>',
+    email_webhook_url: '',
+    sms_provider: 'disabled',
+    sms_api_key: '',
+    sms_sender_id: 'BOSSBUNDLE',
+    sms_webhook_url: '',
+    whatsapp_provider: 'disabled',
+    whatsapp_api_key: '',
+    whatsapp_phone_number_id: '',
+    whatsapp_instance_id: '',
+    whatsapp_webhook_url: '',
     momo_network: 'MTN MoMo',
     momo_number: '',
     momo_account_name: '',

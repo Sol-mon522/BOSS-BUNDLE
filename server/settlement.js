@@ -1,6 +1,7 @@
 import { db, getSettingsMap, createAdminNotification } from './db.js';
 import { generateCode } from './auth.js';
 import { dispatchOrderToSupplier, refundPaystackTransaction } from './services/integrations.js';
+import { notifyCustomerEvent } from './services/notifications.js';
 
 export function recordTransaction({
   userId,
@@ -132,6 +133,22 @@ export async function refundOrderAutomatically(
      WHERE id = ?`
   ).run(finalStatus, refundMethod, refundRef, notice, new Date().toISOString(), order.id);
 
+  await notifyCustomerEvent(
+    'order_refunded',
+    {
+      userId: order.user_id || null,
+      email: order.buyer_email || '',
+      phone: order.beneficiary_phone || '',
+      whatsapp: order.beneficiary_phone || '',
+    },
+    {
+      orderCode: order.order_code,
+      amount: order.sale_price,
+      refundMethod: methodLabel,
+      refundReference: refundRef,
+    }
+  ).catch(() => {});
+
   return { ok: true, refundMethod, refundReference: refundRef };
 }
 
@@ -226,6 +243,39 @@ export async function createAndDispatchOrder({
       `Auto-refund (${orderCode}): ${dispatchResult.response}`,
       'Failed'
     );
+  } else if (dispatchResult.status === 'Delivered') {
+    await notifyCustomerEvent(
+      'order_delivered',
+      {
+        userId,
+        email: buyerEmail,
+        phone: beneficiaryPhone,
+        whatsapp: beneficiaryPhone,
+      },
+      {
+        orderCode,
+        network: pkg.network,
+        packageLabel: pkg.label,
+        beneficiaryPhone,
+        amount: salePrice,
+      }
+    ).catch(() => {});
+  } else if (dispatchResult.status === 'Awaiting approval') {
+    await notifyCustomerEvent(
+      'order_awaiting_approval',
+      {
+        userId,
+        email: buyerEmail,
+        phone: beneficiaryPhone,
+        whatsapp: beneficiaryPhone,
+      },
+      {
+        orderCode,
+        network: pkg.network,
+        packageLabel: pkg.label,
+        beneficiaryPhone,
+      }
+    ).catch(() => {});
   }
 
   return db.prepare('SELECT * FROM orders WHERE id = ?').get(created.id);
@@ -283,6 +333,22 @@ export async function retryOrderDispatch(orderId) {
       `Order ${order.order_code} (${order.network} ${order.package_label} to ${order.beneficiary_phone}) was approved and delivered on retry #${nextAttempt}.`,
       order.order_code
     );
+    await notifyCustomerEvent(
+      'order_delivered',
+      {
+        userId: order.user_id || null,
+        email: order.buyer_email || '',
+        phone: order.beneficiary_phone || '',
+        whatsapp: order.beneficiary_phone || '',
+      },
+      {
+        orderCode: order.order_code,
+        network: order.network,
+        packageLabel: order.package_label,
+        beneficiaryPhone: order.beneficiary_phone,
+        amount: order.sale_price,
+      }
+    ).catch(() => {});
   } else if (dispatchResult.status === 'Awaiting approval') {
     const nextRetry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
     db.prepare(
@@ -434,6 +500,11 @@ export async function settlePaymentIntent(reference, sourceLabel = 'PAYSTACK', o
       reference,
       description: `Wallet funded via ${sourceLabel}`,
     });
+    await notifyCustomerEvent(
+      'payment_confirmed',
+      { userId: user.id, email: user.email, phone: user.phone, whatsapp: user.whatsapp || user.phone, firstName: user.first_name },
+      { reference, amount: intent.amount, summary: 'Wallet Top-up' }
+    ).catch(() => {});
     const out = { alreadyCompleted: false, purpose: 'wallet_topup', walletBalance: after };
     db.prepare("UPDATE payment_intents SET status = 'completed', result_json = ? WHERE id = ?").run(JSON.stringify(out), intent.id);
     return out;
@@ -447,6 +518,22 @@ export async function settlePaymentIntent(reference, sourceLabel = 'PAYSTACK', o
     }
 
     const items = meta.items || [];
+    const primaryPhone = meta.momoPhone || items[0]?.beneficiaryPhone || '';
+    await notifyCustomerEvent(
+      'payment_confirmed',
+      {
+        userId: intent.user_id || null,
+        email: meta.buyerEmail || '',
+        phone: primaryPhone,
+        whatsapp: primaryPhone,
+      },
+      {
+        reference,
+        amount: intent.amount,
+        summary: meta.description || `${items.length} data bundle order(s)`,
+      }
+    ).catch(() => {});
+
     const createdOrders = [];
     for (const item of items) {
       const pkg = db.prepare('SELECT * FROM packages WHERE id = ?').get(item.packageId);

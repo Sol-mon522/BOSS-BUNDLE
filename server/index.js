@@ -31,6 +31,7 @@ import {
   retryOrderDispatch,
   processAwaitingApprovalQueue,
 } from './settlement.js';
+import { getMessagingConfig, notifyCustomerEvent } from './services/notifications.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 initDatabase();
@@ -167,13 +168,14 @@ app.get('/api/public/config', (_req, res) => {
 // ==========================================
 // AUTHENTICATION & PROFILE
 // ==========================================
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   const {
     firstName,
     lastName,
     username,
     email,
     phone,
+    whatsapp = '',
     password,
     referralCode,
     businessName,
@@ -244,14 +246,15 @@ app.post('/api/auth/register', (req, res) => {
   const newRefCode = generateCode('', 8);
 
   const info = db.prepare(
-    `INSERT INTO users (username, email, first_name, last_name, phone, business_name, password_hash, role, status, store_access, api_access, wallet_balance, referral_code, referred_by_user_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, 0.0, ?, ?, ?)`
+    `INSERT INTO users (username, email, first_name, last_name, phone, whatsapp, business_name, password_hash, role, status, store_access, api_access, wallet_balance, referral_code, referred_by_user_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, 0.0, ?, ?, ?)`
   ).run(
     cleanUsername,
     cleanEmail,
     String(firstName).trim(),
     String(lastName).trim(),
     String(phone).trim(),
+    String(whatsapp || phone).trim(),
     String(businessName || '').trim(),
     hashPassword(password),
     assignedRole,
@@ -281,6 +284,25 @@ app.post('/api/auth/register', (req, res) => {
   }
 
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
+  await notifyCustomerEvent(
+    'welcome',
+    {
+      userId: user.id,
+      email: user.email,
+      phone: user.phone,
+      whatsapp: user.whatsapp || user.phone,
+      firstName: user.first_name,
+      username: user.username,
+      role: user.role,
+    },
+    {
+      orderCode: `WELCOME-${user.id}`,
+      firstName: user.first_name,
+      username: user.username,
+      role: user.role,
+    }
+  ).catch(() => {});
+
   const token = signToken({ userId: user.id, role: user.role });
   res.status(201).json({ token, user: sanitizeUser(user) });
 });
@@ -490,6 +512,23 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
         db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, currentUser.id);
         const orderCodePreview = 'pending';
 
+        const walletRef = generateCode('WLT-', 8);
+        await notifyCustomerEvent(
+          'payment_confirmed',
+          {
+            userId: currentUser.id,
+            email: currentUser.email,
+            phone: item.beneficiaryPhone || currentUser.phone,
+            whatsapp: currentUser.whatsapp || item.beneficiaryPhone || currentUser.phone,
+            firstName: currentUser.first_name,
+          },
+          {
+            reference: walletRef,
+            amount: item.salePrice,
+            summary: `${item.pkg.network} ${item.pkg.label} to ${item.beneficiaryPhone}`,
+          }
+        ).catch(() => {});
+
         const order = await createAndDispatchOrder({
           userId: currentUser.id,
           buyerEmail: currentUser.email,
@@ -498,7 +537,7 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
           salePrice: item.salePrice,
           basePrice: Number(item.pkg.base_price),
           paymentMethod: 'wallet',
-          paymentReference: generateCode('WLT-', 8),
+          paymentReference: walletRef,
         });
         createdOrders.push(order);
 
@@ -1855,6 +1894,23 @@ app.post('/api/public/store/:identifier/checkout', async (req, res) => {
       const after = Number((before - salePrice).toFixed(2));
       db.prepare('UPDATE users SET wallet_balance = ? WHERE id = ?').run(after, authUser.id);
 
+      const storeWalletRef = generateCode('WLT-', 8);
+      await notifyCustomerEvent(
+        'payment_confirmed',
+        {
+          userId: authUser.id,
+          email: authUser.email,
+          phone: phone || authUser.phone,
+          whatsapp: authUser.whatsapp || phone || authUser.phone,
+          firstName: authUser.first_name,
+        },
+        {
+          reference: storeWalletRef,
+          amount: salePrice,
+          summary: `${storePkg.network} ${storePkg.label} to ${phone}`,
+        }
+      ).catch(() => {});
+
       const order = await createAndDispatchOrder({
         userId: authUser.id,
         buyerEmail: authUser.email,
@@ -1865,7 +1921,7 @@ app.post('/api/public/store/:identifier/checkout', async (req, res) => {
         salePrice,
         basePrice: Number(storePkg.base_price),
         paymentMethod: 'wallet',
-        paymentReference: generateCode('WLT-', 8),
+        paymentReference: storeWalletRef,
       });
 
       recordTransaction({
@@ -2231,6 +2287,24 @@ app.patch('/api/admin/orders/:id', requireRole('super_admin'), async (req, res) 
   }
 
   db.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?').run(status, new Date().toISOString(), order.id);
+  if (status === 'Delivered' && order.status !== 'Delivered') {
+    await notifyCustomerEvent(
+      'order_delivered',
+      {
+        userId: order.user_id || null,
+        email: order.buyer_email || '',
+        phone: order.beneficiary_phone || '',
+        whatsapp: order.beneficiary_phone || '',
+      },
+      {
+        orderCode: order.order_code,
+        network: order.network,
+        packageLabel: order.package_label,
+        beneficiaryPhone: order.beneficiary_phone,
+        amount: order.sale_price,
+      }
+    ).catch(() => {});
+  }
   res.json({ ok: true });
 });
 
@@ -2472,8 +2546,79 @@ app.get('/api/admin/integrations', requireRole('super_admin'), (_req, res) => {
   }));
   const settings = getSettingsMap();
   const logs = db.prepare('SELECT * FROM api_logs ORDER BY id DESC LIMIT 40').all();
+  const messageLogs = db.prepare("SELECT * FROM customer_messages WHERE channel != 'in_app' ORDER BY id DESC LIMIT 50").all();
+  const msgCfg = getMessagingConfig();
 
-  res.json({ gateways, suppliers, settings, logs });
+  res.json({
+    gateways,
+    suppliers,
+    settings,
+    logs,
+    messageLogs,
+    messagingStatus: {
+      emailProvider: msgCfg.email.provider,
+      emailConfigured: Boolean(msgCfg.email.apiKey || msgCfg.email.webhookUrl),
+      smsProvider: msgCfg.sms.provider,
+      smsConfigured: Boolean(msgCfg.sms.apiKey || msgCfg.sms.webhookUrl),
+      whatsappProvider: msgCfg.whatsapp.provider,
+      whatsappConfigured: Boolean(msgCfg.whatsapp.apiKey || msgCfg.whatsapp.webhookUrl),
+    },
+  });
+});
+
+app.get('/api/notifications', requireAuth, (req, res) => {
+  const messages = db
+    .prepare(
+      "SELECT * FROM customer_messages WHERE user_id = ? AND channel = 'in_app' ORDER BY id DESC LIMIT 40"
+    )
+    .all(req.user.id);
+  const unreadCount = db
+    .prepare(
+      "SELECT COUNT(*) as c FROM customer_messages WHERE user_id = ? AND channel = 'in_app' AND is_read = 0"
+    )
+    .get(req.user.id).c;
+  res.json({ messages, unreadCount });
+});
+
+app.post('/api/notifications/read', requireAuth, (req, res) => {
+  const { id } = req.body || {};
+  if (id) {
+    db.prepare('UPDATE customer_messages SET is_read = 1 WHERE id = ? AND user_id = ?').run(Number(id), req.user.id);
+  } else {
+    db.prepare('UPDATE customer_messages SET is_read = 1 WHERE user_id = ?').run(req.user.id);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/messaging/test', requireRole('super_admin'), async (req, res) => {
+  try {
+    const { email = '', phone = '', eventType = 'welcome' } = req.body || {};
+    if (!email && !phone) {
+      return res.status(400).json({ error: 'Enter at least a test Email or Phone/WhatsApp number.' });
+    }
+    const results = await notifyCustomerEvent(
+      eventType,
+      {
+        email: String(email).trim(),
+        phone: String(phone).trim(),
+        whatsapp: String(phone).trim(),
+        firstName: 'Test Customer',
+        username: 'testbuyer',
+      },
+      {
+        orderCode: `TEST-MSG-${generateCode('', 6)}`,
+        reference: `BB-TEST-${generateCode('', 6)}`,
+        amount: 25,
+        network: 'MTN',
+        packageLabel: '5GB',
+        beneficiaryPhone: phone || '0536072060',
+        summary: 'MTN 5GB Bundle',
+      }
+    );
+    res.json({ ok: true, results });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.put('/api/admin/integrations/gateway/:provider', requireRole('super_admin'), (req, res) => {
