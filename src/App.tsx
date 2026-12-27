@@ -23,9 +23,11 @@ import {
   ChevronUp,
   Shield,
   Menu,
+  Search,
 } from 'lucide-react';
 import { api, getToken, setToken } from './lib/api';
-import { DataPackage, PublicConfig, User } from './types';
+import { DataPackage, PublicConfig, ThemeMode, User } from './types';
+import { getSavedTheme, getThemeClasses, saveTheme } from './lib/theme';
 import { WelcomePage } from './pages/WelcomePage';
 import { AuthPage } from './pages/AuthPage';
 import {
@@ -42,6 +44,9 @@ import { MyStoreView, SubAgentsView, WithdrawRewardsView } from './pages/AgentPa
 import { StorefrontPage } from './pages/StorefrontPage';
 import { AdminPortal } from './pages/AdminPortal';
 import { PackageGrid } from './components/PackageGrid';
+import { TopTickerBar } from './components/TopTickerBar';
+import { ThemeSwitcher } from './components/ThemeSwitcher';
+import { OrderTrackerModal, OrderTrackerPanel } from './components/OrderTracker';
 import {
   AddFundsModal,
   BuyBundleModal,
@@ -55,6 +60,7 @@ type SectionId =
   | 'dashboard'
   | 'packages'
   | 'orders'
+  | 'track'
   | 'afa'
   | 'transactions'
   | 'profile'
@@ -75,7 +81,16 @@ export function App() {
   const [section, setSection] = useState<SectionId>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [darkMode, setDarkMode] = useState(false);
+  const [theme, setThemeState] = useState<ThemeMode>(() => getSavedTheme());
+  const [trackerOpen, setTrackerOpen] = useState(false);
+
+  function setTheme(next: ThemeMode) {
+    setThemeState(next);
+    saveTheme(next);
+  }
+
+  const tc = getThemeClasses(theme);
+  const darkMode = tc.isDark;
 
   const [config, setConfig] = useState<PublicConfig>({
     siteName: 'BOSS_BUNDLE',
@@ -190,6 +205,10 @@ export function App() {
       <StorefrontPage
         identifier={identifier}
         currentUser={user}
+        theme={theme}
+        onChangeTheme={setTheme}
+        tickerText={config.tickerText}
+        whatsappUrl={config.whatsappChannelUrl || config.communityWhatsappUrl}
         onExit={() => navigate('/')}
       />
     );
@@ -220,6 +239,9 @@ export function App() {
         <WelcomePage
           whatsappUrl={whatsappUrl}
           whatsappPhone={whatsappPhone}
+          tickerText={config.tickerText}
+          theme={theme}
+          onChangeTheme={setTheme}
           onJoinNow={(mode = 'register', type = 'user') => {
             setAuthInitialMode(mode);
             setAuthInitialType(type);
@@ -237,6 +259,9 @@ export function App() {
         referralCode={ref}
         whatsappUrl={whatsappUrl}
         whatsappPhone={whatsappPhone}
+        tickerText={config.tickerText}
+        theme={theme}
+        onChangeTheme={setTheme}
         onBackToWelcome={!isDirectAuthPath ? () => setShowAuthScreen(false) : undefined}
         onAuthenticated={(u) => {
           setUser(u);
@@ -259,6 +284,7 @@ export function App() {
     { id: 'dashboard', label: 'Dashboard', icon: Home, iconBg: 'text-blue-600' },
     { id: 'packages', label: 'Data Packages', icon: Wifi, iconBg: 'text-emerald-600' },
     { id: 'orders', label: 'My Orders', icon: ShoppingBag, iconBg: 'text-blue-500' },
+    { id: 'track', label: 'Track Orders', icon: Search, iconBg: 'text-cyan-500' },
     { id: 'afa', label: 'AFA Orders', icon: Star, iconBg: 'text-amber-500' },
     { id: 'transactions', label: 'Transactions', icon: Wallet, iconBg: 'text-orange-500' },
     { id: 'profile', label: 'Profile', icon: UserIcon, iconBg: 'text-purple-600' },
@@ -279,7 +305,7 @@ export function App() {
   }
 
   return (
-    <div className={`min-h-screen flex ${darkMode ? 'bg-slate-900 text-slate-100' : 'bg-[#f4f6fb] text-slate-800'}`}>
+    <div className={`min-h-screen flex ${tc.pageBg} transition-colors duration-200`}>
       {/* Mobile overlay */}
       {mobileMenuOpen && (
         <div onClick={() => setMobileMenuOpen(false)} className="fixed inset-0 bg-slate-900/50 z-30 lg:hidden" />
@@ -287,11 +313,9 @@ export function App() {
 
       {/* Left Sidebar matching video */}
       <aside
-        className={`fixed lg:sticky top-0 left-0 z-40 h-screen border-r transition-all duration-200 flex flex-col ${
-          darkMode ? 'bg-slate-950 border-slate-800' : 'bg-white border-slate-200/80'
-        } ${sidebarCollapsed ? 'w-20' : 'w-60'} ${
-          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
-        }`}
+        className={`fixed lg:sticky top-0 left-0 z-40 h-screen border-r transition-all duration-200 flex flex-col ${tc.sidebarBg} ${
+          sidebarCollapsed ? 'w-20' : 'w-60'
+        } ${mobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'}`}
       >
         {/* Brand Header */}
         <div className="px-4 py-4 flex items-center justify-between border-b border-slate-100 dark:border-slate-800">
@@ -340,14 +364,10 @@ export function App() {
                   setMobileMenuOpen(false);
                 }}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold transition cursor-pointer ${
-                  active
-                    ? 'bg-[#eef4ff] text-[#2563eb] font-bold'
-                    : darkMode
-                    ? 'text-slate-300 hover:bg-slate-800'
-                    : 'text-slate-600 hover:bg-slate-50'
+                  active ? tc.navActive : tc.navIdle
                 }`}
               >
-                <item.icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#2563eb]' : item.iconBg}`} />
+                <item.icon className={`w-4 h-4 shrink-0 ${active ? 'text-current' : item.iconBg}`} />
                 {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
               </button>
             );
@@ -381,44 +401,50 @@ export function App() {
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
+        <TopTickerBar
+          text={config.tickerText}
+          onOpenUpdatesUrl={config.whatsappChannelUrl || config.communityWhatsappUrl}
+        />
+
         {/* Top Bar matching video */}
         <header
-          className={`sticky top-0 z-20 border-b px-4 lg:px-7 py-3.5 flex items-center justify-between ${
-            darkMode ? 'bg-slate-950/95 border-slate-800' : 'bg-white/95 border-slate-200/80'
-          } backdrop-blur-xs`}
+          className={`sticky top-0 z-20 border-b px-4 lg:px-7 py-3 flex flex-wrap items-center justify-between gap-2 ${tc.headerBg} backdrop-blur-xs`}
         >
           <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 rounded-lg border border-slate-200 text-slate-600"
+              className={`lg:hidden p-2 rounded-lg border ${tc.inputBg}`}
             >
               <Menu className="w-4 h-4" />
             </button>
             <h1 className="text-base sm:text-lg font-extrabold tracking-tight">{currentTitle}</h1>
           </div>
 
-          <div className="flex items-center gap-3 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => setTrackerOpen(true)}
+              className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Track Order</span>
+            </button>
+
+            <ThemeSwitcher theme={theme} onChange={setTheme} compact />
+
             <button
               type="button"
               onClick={() => notify('No new notifications yet.')}
-              className="relative p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
+              className="relative p-2 rounded-xl hover:bg-white/10 cursor-pointer"
             >
               <Bell className="w-4 h-4" />
             </button>
 
             <button
               type="button"
-              onClick={() => setDarkMode((d) => !d)}
-              className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
-            >
-              {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
-            </button>
-
-            <button
-              type="button"
               onClick={() => setCartOpen(true)}
-              className="relative p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 cursor-pointer"
+              className="relative p-2 rounded-xl hover:bg-white/10 cursor-pointer"
             >
               <ShoppingCart className="w-4 h-4" />
               <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-emerald-500 text-white text-[10px] font-bold flex items-center justify-center">
@@ -429,7 +455,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setSection('profile')}
-              className="flex items-center gap-2 pl-2 pr-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer"
+              className={`flex items-center gap-2 pl-2 pr-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${tc.inputBg}`}
             >
               <div className="w-6 h-6 rounded-full bg-blue-600 text-white text-[10px] flex items-center justify-center">
                 {user.first_name[0]}
@@ -474,6 +500,7 @@ export function App() {
             <PackageGrid
               packages={packages}
               darkMode={darkMode}
+              theme={theme}
               onBuyNow={(p) => setBuyPkg(p)}
               onAddToCart={handleAddToCart}
             />
@@ -488,6 +515,10 @@ export function App() {
                 setSection('complaints');
               }}
             />
+          )}
+
+          {section === 'track' && (
+            <OrderTrackerPanel theme={theme} isAuthenticated />
           )}
 
           {section === 'afa' && (
@@ -632,6 +663,13 @@ export function App() {
           notify('Payment verified and processed!');
           refreshUserAndData();
         }}
+      />
+
+      <OrderTrackerModal
+        open={trackerOpen}
+        theme={theme}
+        isAuthenticated
+        onClose={() => setTrackerOpen(false)}
       />
     </div>
   );

@@ -66,6 +66,8 @@ export interface PaymentGatewayPublic {
   supportsDirectMomo?: boolean;
 }
 
+export type ThemeMode = 'white' | 'black' | 'blue';
+
 export interface PublicConfig {
   siteName: string;
   afaPrice: number;
@@ -74,6 +76,7 @@ export interface PublicConfig {
   whatsappChannelUrl?: string;
   whatsappChannelPhone?: string;
   supportPhone: string;
+  tickerText?: string;
   momoSettings?: {
     network: string;
     number: string;

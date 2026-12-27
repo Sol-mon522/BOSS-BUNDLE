@@ -6,6 +6,25 @@
   }
 }
 
+@keyframes boss-marquee {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.animate-boss-marquee {
+  display: inline-flex;
+  width: max-content;
+  animation: boss-marquee 38s linear infinite;
+}
+
+.boss-marquee-wrap:hover .animate-boss-marquee {
+  animation-play-state: paused;
+}
+
 /* Custom subtle scrollbars matching clean dashboard aesthetic */
 ::-webkit-scrollbar {
   width: 6px;
