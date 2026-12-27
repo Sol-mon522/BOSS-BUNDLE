@@ -81,6 +81,12 @@ export const AdminPortal: React.FC<{
   const [orderTestLoading, setOrderTestLoading] = useState(false);
   const [orderTestResult, setOrderTestResult] = useState<any>(null);
 
+  // Messaging Test state
+  const [msgTestEmail, setMsgTestEmail] = useState('');
+  const [msgTestPhone, setMsgTestPhone] = useState('');
+  const [msgTestEvent, setMsgTestEvent] = useState('welcome');
+  const [msgTestSending, setMsgTestSending] = useState(false);
+
   const [showNewSupplier, setShowNewSupplier] = useState(false);
   const [newSupplier, setNewSupplier] = useState({
     name: '',
@@ -1808,6 +1814,284 @@ export const AdminPortal: React.FC<{
                   </div>
                 </div>
               ))}
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-bold text-base flex items-center gap-2 text-slate-900">
+                    <Bell className="w-5 h-5 text-emerald-600" /> Customer Auto-Notifications (Email, SMS &amp; WhatsApp)
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Automatically messages customers on registration (Welcome), payment confirmation (Congratulations), bundle delivery, MTN approval wait, or refund.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between font-bold text-slate-900">
+                    <span>Email Alerts</span>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={integrations.settings.notify_email_enabled !== 'false'}
+                        onChange={(e) =>
+                          setIntegrations({
+                            ...integrations,
+                            settings: { ...integrations.settings, notify_email_enabled: e.target.checked ? 'true' : 'false' },
+                          })
+                        }
+                      />
+                      Enabled
+                    </label>
+                  </div>
+                  <select
+                    value={integrations.settings.email_provider || 'disabled'}
+                    onChange={(e) =>
+                      setIntegrations({ ...integrations, settings: { ...integrations.settings, email_provider: e.target.value } })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white"
+                  >
+                    <option value="disabled">Disabled / Render Env Only</option>
+                    <option value="resend">Resend (API Key)</option>
+                    <option value="brevo">Brevo / Sendinblue (API Key)</option>
+                    <option value="webhook">Custom Email Webhook</option>
+                  </select>
+                  <input
+                    type="password"
+                    value={integrations.settings.email_api_key || ''}
+                    onChange={(e) =>
+                      setIntegrations({ ...integrations, settings: { ...integrations.settings, email_api_key: e.target.value } })
+                    }
+                    placeholder="Resend / Brevo API Key (or set RESEND_API_KEY)"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white font-mono text-[11px]"
+                  />
+                  <input
+                    value={integrations.settings.email_from || ''}
+                    onChange={(e) =>
+                      setIntegrations({ ...integrations, settings: { ...integrations.settings, email_from: e.target.value } })
+                    }
+                    placeholder="From: BOSS_BUNDLE <no-reply@yourdomain.com>"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-[11px]"
+                  />
+                  {integrations.settings.email_provider === 'webhook' && (
+                    <input
+                      value={integrations.settings.email_webhook_url || ''}
+                      onChange={(e) =>
+                        setIntegrations({ ...integrations, settings: { ...integrations.settings, email_webhook_url: e.target.value } })
+                      }
+                      placeholder="https://your-email-webhook..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white font-mono text-[11px]"
+                    />
+                  )}
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between font-bold text-slate-900">
+                    <span>Ghana SMS Alerts</span>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={integrations.settings.notify_sms_enabled !== 'false'}
+                        onChange={(e) =>
+                          setIntegrations({
+                            ...integrations,
+                            settings: { ...integrations.settings, notify_sms_enabled: e.target.checked ? 'true' : 'false' },
+                          })
+                        }
+                      />
+                      Enabled
+                    </label>
+                  </div>
+                  <select
+                    value={integrations.settings.sms_provider || 'disabled'}
+                    onChange={(e) =>
+                      setIntegrations({ ...integrations, settings: { ...integrations.settings, sms_provider: e.target.value } })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white"
+                  >
+                    <option value="disabled">Disabled / Render Env Only</option>
+                    <option value="arkesel">Arkesel Ghana SMS</option>
+                    <option value="mnotify">mNotify Ghana SMS</option>
+                    <option value="webhook">Custom SMS Webhook</option>
+                  </select>
+                  <input
+                    type="password"
+                    value={integrations.settings.sms_api_key || ''}
+                    onChange={(e) =>
+                      setIntegrations({ ...integrations, settings: { ...integrations.settings, sms_api_key: e.target.value } })
+                    }
+                    placeholder="Arkesel / mNotify API Key"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white font-mono text-[11px]"
+                  />
+                  <input
+                    value={integrations.settings.sms_sender_id || 'BOSSBUNDLE'}
+                    onChange={(e) =>
+                      setIntegrations({ ...integrations, settings: { ...integrations.settings, sms_sender_id: e.target.value } })
+                    }
+                    placeholder="Sender ID (max 11 chars, e.g. BOSSBUNDLE)"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-[11px]"
+                  />
+                  {integrations.settings.sms_provider === 'webhook' && (
+                    <input
+                      value={integrations.settings.sms_webhook_url || ''}
+                      onChange={(e) =>
+                        setIntegrations({ ...integrations, settings: { ...integrations.settings, sms_webhook_url: e.target.value } })
+                      }
+                      placeholder="https://your-sms-webhook..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white font-mono text-[11px]"
+                    />
+                  )}
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between font-bold text-slate-900">
+                    <span>WhatsApp Alerts</span>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={integrations.settings.notify_whatsapp_enabled !== 'false'}
+                        onChange={(e) =>
+                          setIntegrations({
+                            ...integrations,
+                            settings: { ...integrations.settings, notify_whatsapp_enabled: e.target.checked ? 'true' : 'false' },
+                          })
+                        }
+                      />
+                      Enabled
+                    </label>
+                  </div>
+                  <select
+                    value={integrations.settings.whatsapp_provider || 'disabled'}
+                    onChange={(e) =>
+                      setIntegrations({ ...integrations, settings: { ...integrations.settings, whatsapp_provider: e.target.value } })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white"
+                  >
+                    <option value="disabled">Disabled / Render Env Only</option>
+                    <option value="meta_cloud">Meta WhatsApp Cloud API</option>
+                    <option value="ultramsg">UltraMsg WhatsApp API</option>
+                    <option value="webhook">Custom WhatsApp Webhook</option>
+                  </select>
+                  <input
+                    type="password"
+                    value={integrations.settings.whatsapp_api_key || ''}
+                    onChange={(e) =>
+                      setIntegrations({ ...integrations, settings: { ...integrations.settings, whatsapp_api_key: e.target.value } })
+                    }
+                    placeholder="WhatsApp API Token"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white font-mono text-[11px]"
+                  />
+                  {integrations.settings.whatsapp_provider === 'meta_cloud' && (
+                    <input
+                      value={integrations.settings.whatsapp_phone_number_id || ''}
+                      onChange={(e) =>
+                        setIntegrations({ ...integrations, settings: { ...integrations.settings, whatsapp_phone_number_id: e.target.value } })
+                      }
+                      placeholder="Meta Phone Number ID"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white font-mono text-[11px]"
+                    />
+                  )}
+                  {integrations.settings.whatsapp_provider === 'ultramsg' && (
+                    <input
+                      value={integrations.settings.whatsapp_instance_id || ''}
+                      onChange={(e) =>
+                        setIntegrations({ ...integrations, settings: { ...integrations.settings, whatsapp_instance_id: e.target.value } })
+                      }
+                      placeholder="UltraMsg Instance ID"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white font-mono text-[11px]"
+                    />
+                  )}
+                  {integrations.settings.whatsapp_provider === 'webhook' && (
+                    <input
+                      value={integrations.settings.whatsapp_webhook_url || ''}
+                      onChange={(e) =>
+                        setIntegrations({ ...integrations, settings: { ...integrations.settings, whatsapp_webhook_url: e.target.value } })
+                      }
+                      placeholder="https://your-whatsapp-webhook..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white font-mono text-[11px]"
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 text-xs">
+                <button
+                  onClick={() => saveSettings(integrations.settings)}
+                  className="px-4 py-2 rounded-xl bg-slate-900 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" /> Save Notification Settings
+                </button>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={msgTestEvent}
+                    onChange={(e) => setMsgTestEvent(e.target.value)}
+                    className="px-2.5 py-2 rounded-xl border border-slate-200 bg-white"
+                  >
+                    <option value="welcome">Welcome</option>
+                    <option value="payment_confirmed">Congratulations (Paid)</option>
+                    <option value="order_delivered">Delivered</option>
+                  </select>
+                  <input
+                    value={msgTestEmail}
+                    onChange={(e) => setMsgTestEmail(e.target.value)}
+                    placeholder="Test email"
+                    className="px-3 py-2 rounded-xl border border-slate-200 w-40"
+                  />
+                  <input
+                    value={msgTestPhone}
+                    onChange={(e) => setMsgTestPhone(e.target.value)}
+                    placeholder="Test phone (059...)"
+                    className="px-3 py-2 rounded-xl border border-slate-200 w-36"
+                  />
+                  <button
+                    type="button"
+                    disabled={msgTestSending}
+                    onClick={async () => {
+                      setMsgTestSending(true);
+                      try {
+                        const res = await api<any>('/api/admin/messaging/test', {
+                          method: 'POST',
+                          body: JSON.stringify({ email: msgTestEmail, phone: msgTestPhone, eventType: msgTestEvent }),
+                        });
+                        notify(`Test sent -> Email: ${res.results?.email || 'skipped'}, SMS: ${res.results?.sms || 'skipped'}, WhatsApp: ${res.results?.whatsapp || 'skipped'}`);
+                        loadAll();
+                      } catch (err: any) {
+                        notify(err.message, true);
+                      } finally {
+                        setMsgTestSending(false);
+                      }
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {msgTestSending ? 'Sending...' : 'Send Test Message'}
+                  </button>
+                </div>
+              </div>
+
+              {(integrations.messageLogs || []).length > 0 && (
+                <div className="overflow-x-auto border rounded-xl border-slate-200">
+                  <table className="w-full text-[11px] text-left">
+                    <thead className="bg-slate-50 text-slate-500 uppercase">
+                      <tr><th className="px-3 py-2">Time</th><th className="px-3 py-2">Event</th><th className="px-3 py-2">Channel</th><th className="px-3 py-2">Recipient</th><th className="px-3 py-2">Status</th><th className="px-3 py-2">Message</th></tr>
+                    </thead>
+                    <tbody>
+                      {integrations.messageLogs.slice(0, 15).map((m: any) => (
+                        <tr key={m.id} className="border-t border-slate-100">
+                          <td className="px-3 py-2 text-slate-400">{formatDateTime(m.created_at)}</td>
+                          <td className="px-3 py-2 font-bold">{m.event_type}</td>
+                          <td className="px-3 py-2 uppercase font-bold">{m.channel} ({m.provider})</td>
+                          <td className="px-3 py-2 font-mono">{m.recipient_email || m.recipient_phone}</td>
+                          <td className={`px-3 py-2 font-bold ${m.status === 'sent' ? 'text-emerald-600' : m.status === 'failed' ? 'text-red-600' : 'text-amber-600'}`}>{m.status}</td>
+                          <td className="px-3 py-2 max-w-xs truncate">{m.message}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
 
             <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
