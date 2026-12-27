@@ -152,6 +152,9 @@ app.get('/api/public/config', (_req, res) => {
     whatsappChannelUrl,
     whatsappChannelPhone,
     supportPhone: whatsappChannelPhone,
+    tickerText:
+      settings.ticker_text ||
+      "🔥 WELCOME TO BOSS_BUNDLE — GHANA'S #1 INSTANT NON-EXPIRY DATA PLUG! ⚡ Fast MTN, Telecel & AirtelTigo Bundles • 💳 Paystack MoMo Instant Prompt • 🛡️ 100% Refund Guarantee • 📢 Official WhatsApp Updates: 0536072060",
     momoSettings: {
       network: settings.momo_network || 'MTN MoMo',
       number: settings.momo_number || '',
@@ -608,6 +611,160 @@ app.post('/api/orders/bulk/validate', requireAuth, (req, res) => {
 
   const totalCost = Number(valid.reduce((sum, v) => sum + v.price, 0).toFixed(2));
   res.json({ valid, invalid, totalCost });
+});
+
+function buildOrderTrackingPayload(o, revealPhone = true) {
+  const digits = String(o.beneficiary_phone || '').replace(/\D/g, '');
+  const maskedPhone =
+    digits.length >= 7 ? `${digits.slice(0, 3)}****${digits.slice(-3)}` : String(o.beneficiary_phone || '');
+
+  const isFailed = o.status === 'Failed';
+  const isRefunded = o.status === 'Refunded';
+  const isAwaiting = o.status === 'Awaiting approval';
+  const isDelivered = o.status === 'Delivered';
+
+  const steps = [
+    {
+      label: 'Order Created',
+      done: true,
+      detail: `${o.network} ${o.package_label}`,
+    },
+    {
+      label: 'Payment Confirmed',
+      done: true,
+      detail: o.payment_method === 'paystack' ? 'Verified via Paystack' : `Paid via ${o.payment_method}`,
+    },
+    {
+      label: 'Sent to Network Supplier',
+      done: isDelivered || isAwaiting || o.status === 'Processing' || isRefunded || isFailed,
+      detail: isAwaiting
+        ? 'Waiting for MTN number approval (auto-retries every 10m)'
+        : isDelivered
+          ? 'Accepted by supplier'
+          : o.status,
+    },
+    {
+      label: isRefunded || isFailed ? 'Refunded' : 'Bundle Delivered',
+      done: isDelivered || isRefunded || (isFailed && Boolean(o.refunded)),
+      detail: isDelivered
+        ? 'Data bundle delivered'
+        : isRefunded || (isFailed && o.refunded)
+          ? `Refunded via ${o.refund_method || o.payment_method}`
+          : 'In progress',
+    },
+  ];
+
+  return {
+    id: o.id,
+    order_code: o.order_code,
+    payment_reference: o.payment_reference || '',
+    network: o.network,
+    package_label: o.package_label,
+    volume_gb: o.volume_gb,
+    beneficiary_phone: revealPhone ? o.beneficiary_phone : maskedPhone,
+    sale_price: o.sale_price,
+    payment_method: o.payment_method,
+    status: o.status,
+    customer_notice: o.customer_notice || '',
+    retry_count: o.retry_count || 0,
+    next_retry_at: o.next_retry_at || '',
+    refunded: Boolean(o.refunded),
+    refund_method: o.refund_method || '',
+    refund_reference: o.refund_reference || '',
+    store_name: o.store_name || '',
+    store_slug: o.store_slug || '',
+    is_store_order: Boolean(o.store_id),
+    created_at: o.created_at,
+    updated_at: o.updated_at,
+    steps,
+  };
+}
+
+// Universal order tracker for both Agents (own + storefront orders) and Non-Agents / Guests
+app.get('/api/orders/track', (req, res) => {
+  const authUser = getAuthUser(req);
+  const rawQuery = String(req.query.q || '').trim();
+
+  if (!rawQuery) {
+    if (!authUser) {
+      return res.json({ orders: [], requiresQuery: true });
+    }
+    const rows =
+      authUser.role === 'super_admin'
+        ? db
+            .prepare(
+              `SELECT o.*, s.store_name, s.slug as store_slug
+               FROM orders o
+               LEFT JOIN stores s ON s.id = o.store_id
+               ORDER BY o.id DESC LIMIT 40`
+            )
+            .all()
+        : db
+            .prepare(
+              `SELECT o.*, s.store_name, s.slug as store_slug
+               FROM orders o
+               LEFT JOIN stores s ON s.id = o.store_id
+               WHERE o.user_id = ? OR o.agent_id = ?
+               ORDER BY o.id DESC LIMIT 40`
+            )
+            .all(authUser.id, authUser.id);
+    return res.json({ orders: rows.map((r) => buildOrderTrackingPayload(r, true)) });
+  }
+
+  if (rawQuery.length < 4) {
+    return res.status(400).json({ error: 'Enter at least 4 characters (Order Code, Reference, or Phone Number).' });
+  }
+
+  const upperQ = rawQuery.toUpperCase();
+  const digitsQ = rawQuery.replace(/\D/g, '');
+  const tail9 = digitsQ.length >= 9 ? digitsQ.slice(-9) : '';
+
+  let rows = db
+    .prepare(
+      `SELECT o.*, s.store_name, s.slug as store_slug
+       FROM orders o
+       LEFT JOIN stores s ON s.id = o.store_id
+       WHERE upper(o.order_code) = ? OR upper(o.payment_reference) = ?
+       ORDER BY o.id DESC LIMIT 25`
+    )
+    .all(upperQ, upperQ);
+
+  const exactCodeOrRefMatch = rows.length > 0;
+
+  if (rows.length === 0 && tail9) {
+    rows = db
+      .prepare(
+        `SELECT o.*, s.store_name, s.slug as store_slug
+         FROM orders o
+         LEFT JOIN stores s ON s.id = o.store_id
+         WHERE o.beneficiary_phone LIKE ?
+         ORDER BY o.id DESC LIMIT 25`
+      )
+      .all(`%${tail9}`);
+  }
+
+  if (rows.length === 0 && authUser) {
+    const likeQ = `%${rawQuery}%`;
+    rows = db
+      .prepare(
+        `SELECT o.*, s.store_name, s.slug as store_slug
+         FROM orders o
+         LEFT JOIN stores s ON s.id = o.store_id
+         WHERE (o.user_id = ? OR o.agent_id = ? OR ? = 'super_admin')
+           AND (o.order_code LIKE ? OR o.payment_reference LIKE ? OR o.beneficiary_phone LIKE ? OR o.package_label LIKE ?)
+         ORDER BY o.id DESC LIMIT 25`
+      )
+      .all(authUser.id, authUser.id, authUser.role, likeQ, likeQ, likeQ, likeQ);
+  }
+
+  const orders = rows.map((o) => {
+    const isOwnerOrAgent = Boolean(
+      authUser && (authUser.id === o.user_id || authUser.id === o.agent_id || authUser.role === 'super_admin')
+    );
+    return buildOrderTrackingPayload(o, isOwnerOrAgent || exactCodeOrRefMatch);
+  });
+
+  res.json({ orders });
 });
 
 app.get('/api/orders', requireAuth, (req, res) => {

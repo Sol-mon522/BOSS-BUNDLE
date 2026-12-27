@@ -358,6 +358,8 @@ function seedInitialData() {
     community_whatsapp_url: 'https://wa.me/233536072060',
     whatsapp_channel_phone: '0536072060',
     support_phone: '0536072060',
+    ticker_text:
+      "🔥 WELCOME TO BOSS_BUNDLE — GHANA'S #1 INSTANT NON-EXPIRY DATA PLUG! ⚡ Fast MTN, Telecel & AirtelTigo Bundles at Unbeatable Prices • 💳 Pay Directly Per Order via Paystack MoMo Prompt (No Wallet Funding Needed!) • 🛡️ Auto-Retry & 100% Paystack Refund Guarantee • 📦 Track Any Order Live Anytime • 📢 Official WhatsApp Updates: 0536072060",
     momo_network: 'MTN MoMo',
     momo_number: '',
     momo_account_name: '',
