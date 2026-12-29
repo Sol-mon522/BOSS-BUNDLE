@@ -4,7 +4,7 @@ import cors from 'cors';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { db, initDatabase, getSettingsMap, logApiActivity } from './db.js';
+import { db, DB_PATH, initDatabase, getSettingsMap, logApiActivity } from './db.js';
 import { hashPassword, verifyPassword, signToken, verifyToken, generateCode } from './auth.js';
 import {
   getGateway,
@@ -2181,7 +2181,110 @@ app.get('/api/admin/overview', requireRole('super_admin'), (_req, res) => {
     },
     notifications,
     recentOrders,
+    runtimeInfo: {
+      isRender: Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID || process.env.RENDER_EXTERNAL_URL),
+      hasPersistentDbPath: Boolean(process.env.DATABASE_PATH),
+      dbPath: DB_PATH,
+      hasOrderMartEnvKey: Boolean(String(process.env.ORDERMART_API_KEY || process.env.SUPPLIER_API_KEY || '').trim()),
+      hasPaystackEnvKey: Boolean(String(process.env.PAYSTACK_SECRET_KEY || '').trim()),
+      hasHubtelEnvCreds: Boolean(
+        String(process.env.HUBTEL_CLIENT_ID || '').trim() &&
+          String(process.env.HUBTEL_CLIENT_SECRET || '').trim() &&
+          String(process.env.HUBTEL_MERCHANT_ACCOUNT || '').trim()
+      ),
+    },
   });
+});
+
+app.get('/api/admin/backup', requireRole('super_admin'), (_req, res) => {
+  const backup = {
+    exportedAt: new Date().toISOString(),
+    version: 1,
+    settings: db.prepare('SELECT key, value FROM platform_settings').all(),
+    suppliers: db.prepare('SELECT * FROM supplier_apis').all(),
+    gateways: db.prepare('SELECT * FROM payment_gateways').all(),
+    packages: db.prepare('SELECT * FROM packages').all(),
+  };
+  res.json(backup);
+});
+
+app.post('/api/admin/restore', requireRole('super_admin'), (req, res) => {
+  const b = req.body || {};
+  if (!b || (!Array.isArray(b.settings) && !Array.isArray(b.suppliers) && !Array.isArray(b.gateways) && !Array.isArray(b.packages))) {
+    return res.status(400).json({ error: 'Invalid backup JSON file.' });
+  }
+  const now = new Date().toISOString();
+  if (Array.isArray(b.settings)) {
+    const upsertSetting = db.prepare('INSERT INTO platform_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+    for (const s of b.settings) {
+      if (s?.key) upsertSetting.run(String(s.key), String(s.value ?? ''));
+    }
+  }
+  if (Array.isArray(b.suppliers)) {
+    for (const sup of b.suppliers) {
+      if (!sup?.name || !sup?.base_url) continue;
+      const existing = db.prepare('SELECT id FROM supplier_apis WHERE id = ?').get(sup.id);
+      if (existing) {
+        db.prepare(
+          `UPDATE supplier_apis SET
+            name = ?, enabled = ?, base_url = ?, auth_type = ?, auth_header_name = ?,
+            api_key = ?, api_secret = ?, endpoint_path = ?, test_endpoint_path = ?, balance_endpoint_path = ?,
+            http_method = ?, payload_template = ?, network_map_json = ?, updated_at = ?
+           WHERE id = ?`
+        ).run(
+          sup.name,
+          sup.enabled ? 1 : 0,
+          sup.base_url,
+          sup.auth_type || 'x-api-key',
+          sup.auth_header_name || 'Authorization',
+          sup.api_key || '',
+          sup.api_secret || '',
+          sup.endpoint_path || '/orders',
+          sup.test_endpoint_path || '/bundles',
+          sup.balance_endpoint_path || '/balance',
+          sup.http_method || 'POST',
+          sup.payload_template || '{"phone_number":"{{phone}}","bundle":"{{bundle_code}}","reference":"{{reference}}"}',
+          sup.network_map_json || '{"MTN":"MTN","TELECEL":"TELECEL","AT - iShare":"AT","AT - BigTime":"ATBT"}',
+          now,
+          existing.id
+        );
+      } else {
+        db.prepare(
+          `INSERT INTO supplier_apis (name, enabled, base_url, auth_type, auth_header_name, api_key, api_secret, endpoint_path, test_endpoint_path, balance_endpoint_path, http_method, payload_template, network_map_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          sup.name,
+          sup.enabled ? 1 : 0,
+          sup.base_url,
+          sup.auth_type || 'x-api-key',
+          sup.auth_header_name || 'Authorization',
+          sup.api_key || '',
+          sup.api_secret || '',
+          sup.endpoint_path || '/orders',
+          sup.test_endpoint_path || '/bundles',
+          sup.balance_endpoint_path || '/balance',
+          sup.http_method || 'POST',
+          sup.payload_template || '{"phone_number":"{{phone}}","bundle":"{{bundle_code}}","reference":"{{reference}}"}',
+          sup.network_map_json || '{"MTN":"MTN","TELECEL":"TELECEL","AT - iShare":"AT","AT - BigTime":"ATBT"}',
+          now
+        );
+      }
+    }
+  }
+  if (Array.isArray(b.gateways)) {
+    for (const gw of b.gateways) {
+      if (!gw?.provider) continue;
+      db.prepare('UPDATE payment_gateways SET enabled = ?, mode = ?, config_json = ?, updated_at = ? WHERE provider = ?').run(
+        gw.enabled ? 1 : 0,
+        gw.mode || 'live',
+        typeof gw.config_json === 'string' ? gw.config_json : JSON.stringify(gw.config_json || {}),
+        now,
+        gw.provider
+      );
+    }
+  }
+  clearNetworkMonitorCache();
+  res.json({ ok: true, message: 'Settings, gateways & supplier APIs restored successfully.' });
 });
 
 app.get('/api/admin/users', requireRole('super_admin'), (_req, res) => {

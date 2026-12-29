@@ -1,11 +1,15 @@
 import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VIDEO_PACKAGES } from './packages-seed.js';
 import { hashPassword, generateCode } from './auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = path.join(__dirname, '..', 'boss_bundle.db');
+export const DB_PATH = process.env.DATABASE_PATH
+  ? path.resolve(process.env.DATABASE_PATH)
+  : path.join(__dirname, '..', 'boss_bundle.db');
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 
 export const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL;');
@@ -340,6 +344,21 @@ export function initDatabase() {
   if (!piCols.includes('failure_reason')) db.exec("ALTER TABLE payment_intents ADD COLUMN failure_reason TEXT DEFAULT '';");
   if (!piCols.includes('verified_at')) db.exec("ALTER TABLE payment_intents ADD COLUMN verified_at TEXT DEFAULT '';");
   if (!piCols.includes('result_json')) db.exec("ALTER TABLE payment_intents ADD COLUMN result_json TEXT DEFAULT '{}';");
+
+  // Auto-upgrade legacy placeholder "Primary Telecom Supplier API" (example-supplier.com) to OrderMart GH v1
+  db.prepare(
+    `UPDATE supplier_apis
+     SET name = 'OrderMart GH',
+         base_url = 'https://ordermartgh.com/api/v1',
+         auth_type = 'x-api-key',
+         endpoint_path = '/orders',
+         test_endpoint_path = '/bundles',
+         balance_endpoint_path = '/balance',
+         payload_template = '{"phone_number":"{{phone}}","bundle":"{{bundle_code}}","reference":"{{reference}}"}',
+         network_map_json = '{"MTN":"MTN","TELECEL":"TELECEL","AT - iShare":"AT","AT - BigTime":"ATBT"}'
+     WHERE LOWER(base_url) LIKE '%example-supplier.com%'
+        OR LOWER(name) = 'primary telecom supplier api'`
+  ).run();
 
   // Auto-upgrade legacy OrderMart supplier configs from broken /bundle/purchase (404) to OrderMart v1 /orders
   db.prepare(
