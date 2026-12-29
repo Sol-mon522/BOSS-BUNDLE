@@ -42,7 +42,25 @@ export const AdminPortal: React.FC<{
   onExitAdmin: () => void;
   onOpenStorefront: (slug: string) => void;
 }> = ({ currentUser, onAuthenticated, onExitAdmin, onOpenStorefront }) => {
-  const [tab, setTab] = useState<AdminTab>('overview');
+  const [tab, setTabState] = useState<AdminTab>(() => {
+    try {
+      const saved = sessionStorage.getItem('boss_bundle_admin_tab') as AdminTab | null;
+      if (saved && ['overview', 'users', 'stores', 'packages', 'orders', 'pending_failed', 'withdrawals', 'integrations'].includes(saved)) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'overview';
+  });
+  function setTab(next: AdminTab) {
+    setTabState(next);
+    try {
+      sessionStorage.setItem('boss_bundle_admin_tab', next);
+    } catch {
+      // ignore storage errors
+    }
+  }
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
 
   // Admin Login state if not super_admin
@@ -119,35 +137,35 @@ export const AdminPortal: React.FC<{
   async function loadAll() {
     if (!currentUser || currentUser.role !== 'super_admin') return;
     const [ov, us, up, st, pk, or, afa, mp, wd, cp, ig, nf, rc, ns] = await Promise.all([
-      api('/api/admin/overview'),
-      api<any>('/api/admin/users'),
-      api<any>('/api/admin/role-upgrades'),
-      api<any>('/api/admin/stores'),
-      api<any>('/api/admin/packages'),
-      api<any>('/api/admin/orders'),
-      api<any>('/api/admin/afa-orders'),
-      api<any>('/api/admin/manual-payments'),
-      api<any>('/api/admin/withdrawals'),
-      api<any>('/api/admin/complaints'),
-      api('/api/admin/integrations'),
+      api('/api/admin/overview').catch(() => null),
+      api<any>('/api/admin/users').catch(() => ({ users: [] })),
+      api<any>('/api/admin/role-upgrades').catch(() => ({ requests: [] })),
+      api<any>('/api/admin/stores').catch(() => ({ stores: [] })),
+      api<any>('/api/admin/packages').catch(() => ({ packages: [] })),
+      api<any>('/api/admin/orders').catch(() => ({ orders: [] })),
+      api<any>('/api/admin/afa-orders').catch(() => ({ orders: [] })),
+      api<any>('/api/admin/manual-payments').catch(() => ({ intents: [] })),
+      api<any>('/api/admin/withdrawals').catch(() => ({ withdrawals: [] })),
+      api<any>('/api/admin/complaints').catch(() => ({ complaints: [] })),
+      api('/api/admin/integrations').catch(() => null),
       api<any>('/api/admin/notifications').catch(() => ({ notifications: [] })),
       api<any>('/api/admin/referral-codes').catch(() => ({ codes: [] })),
       api<NetworkMonitorStatus>('/api/network-status').catch(() => null),
     ]);
-    setOverview(ov);
-    setUsers(us.users);
-    setUpgrades(up.requests);
-    setStores(st.stores);
-    setPackages(pk.packages);
-    setOrders(or.orders);
+    if (ov) setOverview(ov);
+    setUsers(us.users || []);
+    setUpgrades(up.requests || []);
+    setStores(st.stores || []);
+    setPackages(pk.packages || []);
+    setOrders(or.orders || []);
     setNotifications(nf?.notifications || ov?.notifications || []);
     setAdminReferralCodes(rc?.codes || []);
     if (ns) setNetworkStatus(ns);
-    setAfaOrders(afa.orders);
-    setManualPayments(mp.intents);
-    setWithdrawals(wd.withdrawals);
-    setComplaints(cp.complaints);
-    setIntegrations(ig);
+    setAfaOrders(afa.orders || []);
+    setManualPayments(mp.intents || []);
+    setWithdrawals(wd.withdrawals || []);
+    setComplaints(cp.complaints || []);
+    if (ig) setIntegrations(ig);
   }
 
   useEffect(() => {
@@ -457,6 +475,37 @@ export const AdminPortal: React.FC<{
       loadAll();
     } catch (err: any) {
       notify(err.message, true);
+    }
+  }
+
+  async function handleExportBackup() {
+    try {
+      const data = await api<any>('/api/admin/backup');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `boss-bundle-config-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify('Configuration backup downloaded!');
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  }
+
+  async function handleImportBackup(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      await api('/api/admin/restore', { method: 'POST', body: JSON.stringify(parsed) });
+      notify('Configuration backup restored!');
+      loadAll();
+    } catch (err: any) {
+      notify(err.message || 'Invalid backup file', true);
+    } finally {
+      e.target.value = '';
     }
   }
 
@@ -1453,6 +1502,34 @@ export const AdminPortal: React.FC<{
         {/* PAYMENT & SUPPLIER API HUB TAB */}
         {tab === 'integrations' && integrations && (
           <div className="space-y-6">
+            {(!overview?.runtimeInfo?.hasPersistentDbPath || !overview?.runtimeInfo?.hasOrderMartEnvKey) && (
+              <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-2">
+                <div className="font-black text-sm flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  Permanent Key Storage (Render Environment Variables &amp; Config Backup)
+                </div>
+                <p className="leading-relaxed">
+                  Render&apos;s free plan resets its local database file whenever new updates deploy or the server restarts. To keep your <b>OrderMart</b>, <b>Paystack</b>, and <b>Hubtel</b> API keys permanently across every refresh and deploy, add them in <b>Render Dashboard → Your Service → Environment</b>: <code>ORDERMART_API_KEY</code>, <code>PAYSTACK_SECRET_KEY</code>, <code>PAYSTACK_PUBLIC_KEY</code>, <code>HUBTEL_CLIENT_ID</code>, <code>HUBTEL_CLIENT_SECRET</code>, <code>HUBTEL_MERCHANT_ACCOUNT</code>.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <span className={`px-2 py-0.5 rounded-full font-bold ${overview?.runtimeInfo?.hasOrderMartEnvKey ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-700'}`}>
+                    ORDERMART_API_KEY Env: {overview?.runtimeInfo?.hasOrderMartEnvKey ? 'Active' : 'Not set in Render Env'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleExportBackup}
+                    className="px-3 py-1.5 rounded-lg bg-slate-900 text-white font-bold cursor-pointer"
+                  >
+                    Download Config Backup (.json)
+                  </button>
+                  <label className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-bold cursor-pointer">
+                    Restore Backup (.json)
+                    <input type="file" accept="application/json" onChange={handleImportBackup} className="hidden" />
+                  </label>
+                </div>
+              </div>
+            )}
+
             <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
               <h3 className="font-bold text-sm flex items-center gap-2"><Shield className="w-4 h-4 text-blue-600" /> Monetization & Store Governance Rules</h3>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
