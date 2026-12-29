@@ -979,9 +979,12 @@ export function getActiveSupplier() {
   const envKey = String(process.env.ORDERMART_API_KEY || process.env.SUPPLIER_API_KEY || '').trim();
   const envBase = String(process.env.SUPPLIER_BASE_URL || '').trim();
   if (row) {
+    const cleanRowBase = String(row.base_url || '').toLowerCase().includes('example-supplier.com')
+      ? ''
+      : row.base_url;
     return normalizeSupplierConfig({
       ...row,
-      base_url: row.base_url || envBase || 'https://ordermartgh.com/api/v1',
+      base_url: cleanRowBase || envBase || 'https://ordermartgh.com/api/v1',
       api_key: String(row.api_key || envKey || '').trim(),
       envConfigured: Boolean(!row.api_key && envKey),
     });
