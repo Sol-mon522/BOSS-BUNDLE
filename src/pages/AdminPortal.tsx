@@ -1719,7 +1719,9 @@ export const AdminPortal: React.FC<{
                           </p>
                         )}
                         {gw.provider === 'hubtel' && (
-                          <p className="text-[11px] text-slate-400">Webhook URL: <code>{window.location.origin}/api/payments/hubtel/webhook</code></p>
+                          <p className="text-[11px] text-slate-400">
+                            Checkout API: <code>https://payproxyapi.hubtel.com/items/initiate</code> • Callback/Webhook URL: <code>{window.location.origin}/api/payments/hubtel/webhook</code>
+                          </p>
                         )}
                       </div>
                       <label className="flex items-center gap-2 font-bold">
