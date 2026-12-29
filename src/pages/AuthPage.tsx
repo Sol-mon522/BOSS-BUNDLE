@@ -337,39 +337,18 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             </button>
 
             {mode === 'login' && (
-              <div className="p-3.5 rounded-2xl border border-purple-200 bg-purple-50/70 space-y-2.5">
-                <div className="flex items-center gap-1.5 text-xs font-extrabold text-purple-900">
-                  <Store className="w-4 h-4 text-purple-600" />
-                  <span>Want to Register as an Agent?</span>
-                </div>
-                <p className="text-[11px] text-purple-800">
-                  Enter the referral code given to you by an existing Agent to create your Agent account.
-                </p>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={refCode}
-                    onChange={(e) => setRefCode(e.target.value.toUpperCase())}
-                    placeholder="Agent Referral Code (e.g. BB-AG-...)"
-                    className="flex-1 px-3 py-2 rounded-xl border border-purple-200 bg-white text-xs font-mono font-bold uppercase focus:outline-none focus:ring-2 focus:ring-purple-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!refCode.trim()) {
-                        setError('Enter the Agent Referral Code given to you by an old Agent first.');
-                        return;
-                      }
-                      setMode('register');
-                      setAccountType('agent');
-                      setError('');
-                    }}
-                    className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs whitespace-nowrap cursor-pointer"
-                  >
-                    Join as Agent
-                  </button>
-                </div>
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('register');
+                  setAccountType('agent');
+                  setError('');
+                }}
+                className="w-full py-2.5 rounded-xl border border-purple-200 bg-purple-50/70 hover:bg-purple-100 text-purple-700 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Store className="w-3.5 h-3.5" />
+                Register as an Agent (Sign Up)
+              </button>
             )}
 
             <a
