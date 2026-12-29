@@ -19,9 +19,12 @@ import {
   AlertTriangle,
   Bell,
   RotateCcw,
+  Wifi,
+  Eye,
 } from 'lucide-react';
 import { api, formatDateTime, formatGHS, setToken } from '../lib/api';
-import { User } from '../types';
+import { NetworkMonitorStatus, User } from '../types';
+import { NetworkStatusPopup } from '../components/NetworkStatusPopup';
 
 type AdminTab =
   | 'overview'
@@ -63,6 +66,9 @@ export const AdminPortal: React.FC<{
   const [complaints, setComplaints] = useState<any[]>([]);
   const [integrations, setIntegrations] = useState<any>(null);
   const [notifications, setNotifications] = useState<any[]>([]);
+  const [networkStatus, setNetworkStatus] = useState<NetworkMonitorStatus | null>(null);
+  const [refreshingNetStatus, setRefreshingNetStatus] = useState(false);
+  const [previewNetPopupOpen, setPreviewNetPopupOpen] = useState(false);
   const [retryingOrderId, setRetryingOrderId] = useState<number | null>(null);
   const [refundingOrderId, setRefundingOrderId] = useState<number | null>(null);
   const [runningRetryQueue, setRunningRetryQueue] = useState(false);
@@ -112,7 +118,7 @@ export const AdminPortal: React.FC<{
 
   async function loadAll() {
     if (!currentUser || currentUser.role !== 'super_admin') return;
-    const [ov, us, up, st, pk, or, afa, mp, wd, cp, ig, nf, rc] = await Promise.all([
+    const [ov, us, up, st, pk, or, afa, mp, wd, cp, ig, nf, rc, ns] = await Promise.all([
       api('/api/admin/overview'),
       api<any>('/api/admin/users'),
       api<any>('/api/admin/role-upgrades'),
@@ -126,6 +132,7 @@ export const AdminPortal: React.FC<{
       api('/api/admin/integrations'),
       api<any>('/api/admin/notifications').catch(() => ({ notifications: [] })),
       api<any>('/api/admin/referral-codes').catch(() => ({ codes: [] })),
+      api<NetworkMonitorStatus>('/api/network-status').catch(() => null),
     ]);
     setOverview(ov);
     setUsers(us.users);
@@ -135,6 +142,7 @@ export const AdminPortal: React.FC<{
     setOrders(or.orders);
     setNotifications(nf?.notifications || ov?.notifications || []);
     setAdminReferralCodes(rc?.codes || []);
+    if (ns) setNetworkStatus(ns);
     setAfaOrders(afa.orders);
     setManualPayments(mp.intents);
     setWithdrawals(wd.withdrawals);
@@ -515,6 +523,19 @@ export const AdminPortal: React.FC<{
     }
   }
 
+  async function refreshNetworkMonitor(force = true) {
+    setRefreshingNetStatus(true);
+    try {
+      const ns = await api<NetworkMonitorStatus>(`/api/network-status${force ? '?refresh=1' : ''}`);
+      setNetworkStatus(ns);
+      notify(`Live OrderMart check complete: ${ns.overallStatus.toUpperCase()}${ns.supplierSpeedNotice ? ` (${ns.supplierSpeedNotice})` : ''}`);
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setRefreshingNetStatus(false);
+    }
+  }
+
   async function handleMarkNotificationsRead() {
     try {
       await api('/api/admin/notifications/read', { method: 'POST', body: JSON.stringify({}) });
@@ -818,6 +839,62 @@ export const AdminPortal: React.FC<{
                 </button>
               </div>
             </div>
+
+            {networkStatus && (
+              <div className={`rounded-2xl border p-4 space-y-2.5 ${networkStatus.hasAlert ? 'bg-amber-50 border-amber-300 text-amber-950' : 'bg-emerald-50 border-emerald-200 text-emerald-950'}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Wifi className={`w-4 h-4 ${networkStatus.hasAlert ? 'text-amber-700' : 'text-emerald-700'}`} />
+                    <span className="font-black text-sm">
+                      Live OrderMart &amp; Telecom Monitor — {networkStatus.overallStatus.toUpperCase()}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => refreshNetworkMonitor(true)}
+                      disabled={refreshingNetStatus}
+                      className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-800 text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${refreshingNetStatus ? 'animate-spin' : ''}`} />
+                      {refreshingNetStatus ? 'Checking...' : 'Check OrderMart Now'}
+                    </button>
+                    {networkStatus.hasAlert && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewNetPopupOpen(true)}
+                        className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" /> Preview Login Popup
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2 text-[11px]">
+                  {['MTN', 'TELECEL', 'AT - iShare', 'AT - BigTime'].map((net) => {
+                    const st = networkStatus.networks?.[net];
+                    const healthy = !st || st.status === 'operational';
+                    return (
+                      <span
+                        key={net}
+                        className={`px-2.5 py-1 rounded-full font-bold border ${
+                          healthy
+                            ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                            : 'bg-amber-200/70 text-amber-950 border-amber-400'
+                        }`}
+                      >
+                        {net}: {st?.label || 'Normal Speed'}
+                      </span>
+                    );
+                  })}
+                </div>
+                {networkStatus.adminDetails && (
+                  <p className="text-[11px] font-medium opacity-85">
+                    Supplier signal: {networkStatus.adminDetails}
+                  </p>
+                )}
+              </div>
+            )}
 
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white rounded-2xl border border-slate-200 p-5">
@@ -1504,6 +1581,118 @@ export const AdminPortal: React.FC<{
                 className="px-5 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 <Save className="w-3.5 h-3.5" /> Save Platform Rules
+              </button>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-bold text-sm flex items-center gap-2 text-slate-900">
+                    <Wifi className="w-4 h-4 text-amber-600" /> OrderMart &amp; Telecom Status Popup Monitor
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Automatically monitors OrderMart ({networkStatus?.supplierOrigin || 'https://ordermartgh.com'}) and telecom bundle availability. Whenever delays, maintenance, or vendor problems occur, customers &amp; agents see an understanding notice popup right after logging in.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => refreshNetworkMonitor(true)}
+                    disabled={refreshingNetStatus}
+                    className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshingNetStatus ? 'animate-spin' : ''}`} />
+                    {refreshingNetStatus ? 'Checking...' : 'Check OrderMart Now'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewNetPopupOpen(true)}
+                    className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" /> Preview Popup
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Monitor Mode</label>
+                  <select
+                    value={integrations.settings.network_monitor_mode || 'auto'}
+                    onChange={(e) =>
+                      setIntegrations({
+                        ...integrations,
+                        settings: { ...integrations.settings, network_monitor_mode: e.target.value },
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                  >
+                    <option value="auto">Auto-Monitor OrderMart &amp; Telecoms (Recommended)</option>
+                    <option value="manual_delayed">Force Popup: Telecom Delays</option>
+                    <option value="manual_maintenance">Force Popup: Telecom Maintenance</option>
+                    <option value="manual_outage">Force Popup: Network / Supplier Outage</option>
+                    <option value="disabled">Disable Customer Popup</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Manual Affected Networks (when forced)</label>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {['MTN', 'TELECEL', 'AT - iShare', 'AT - BigTime'].map((net) => {
+                      const currentList = String(integrations.settings.network_monitor_networks || '')
+                        .split(',')
+                        .map((x) => x.trim())
+                        .filter(Boolean);
+                      const checked = currentList.includes(net);
+                      return (
+                        <label key={net} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer text-[11px] font-bold">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const next = e.target.checked
+                                ? [...currentList, net]
+                                : currentList.filter((item) => item !== net);
+                              setIntegrations({
+                                ...integrations,
+                                settings: { ...integrations.settings, network_monitor_networks: next.join(',') },
+                              });
+                            }}
+                          />
+                          {net}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Custom Popup Message (Optional)</label>
+                  <input
+                    value={integrations.settings.network_monitor_custom_message || ''}
+                    onChange={(e) =>
+                      setIntegrations({
+                        ...integrations,
+                        settings: { ...integrations.settings, network_monitor_custom_message: e.target.value },
+                      })
+                    }
+                    placeholder="Leave blank for automatic empathetic wording"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  await saveSettings({
+                    network_monitor_mode: integrations.settings.network_monitor_mode || 'auto',
+                    network_monitor_networks: integrations.settings.network_monitor_networks || '',
+                    network_monitor_custom_message: integrations.settings.network_monitor_custom_message || '',
+                  });
+                  refreshNetworkMonitor(true);
+                }}
+                className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" /> Save Monitor Rules &amp; Refresh
               </button>
             </div>
 
@@ -2258,6 +2447,40 @@ export const AdminPortal: React.FC<{
           </form>
         </div>
       )}
+
+      <NetworkStatusPopup
+        open={previewNetPopupOpen}
+        status={
+          networkStatus?.hasAlert
+            ? networkStatus
+            : {
+                hasAlert: true,
+                overallStatus: 'maintenance',
+                severity: 'warning',
+                supplierName: networkStatus?.supplierName || 'OrderMart GH',
+                affectedNetworks: ['MTN'],
+                networks: {
+                  MTN: { status: 'maintenance', label: 'Maintenance / Paused' },
+                  TELECEL: { status: 'operational', label: 'Normal Speed' },
+                  'AT - iShare': { status: 'operational', label: 'Normal Speed' },
+                  'AT - BigTime': { status: 'operational', label: 'Normal Speed' },
+                },
+                headline: 'MTN Maintenance Notice — Thank You for Your Patience',
+                message:
+                  "Dear valued customer, MTN is currently undergoing temporary telecom maintenance on our supplier's end (other networks remain available as normal). We really appreciate your patience while the telecom engineers wrap this up.",
+                reassurancePoints: [
+                  'Your payments and wallet balance are 100% safe — every transaction is tracked automatically.',
+                  'If an MTN number awaits approval or a vendor delays an order, our system retries automatically or refunds you cleanly.',
+                  'Need an urgent update? Use Track Order anytime or message our WhatsApp support team directly.',
+                ],
+                incidentKey: 'preview',
+                checkedAt: new Date().toISOString(),
+              }
+        }
+        whatsappUrl={integrations?.settings?.community_whatsapp_url || 'https://wa.me/233536072060'}
+        supportPhone={integrations?.settings?.whatsapp_channel_phone || '0536072060'}
+        onAcknowledge={() => setPreviewNetPopupOpen(false)}
+      />
     </div>
   );
 };
