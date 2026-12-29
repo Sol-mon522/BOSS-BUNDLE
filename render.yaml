@@ -24,3 +24,7 @@ services:
         sync: false
       - key: WHATSAPP_WEBHOOK_URL
         sync: false
+      - key: ORDERMART_API_KEY
+        sync: false
+      - key: SUPPLIER_BASE_URL
+        sync: false
