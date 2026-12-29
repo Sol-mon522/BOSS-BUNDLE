@@ -18,6 +18,8 @@ import {
   dispatchOrderToSupplier,
   buildSupplierAuthHeaders,
   joinSupplierUrl,
+  isOrderMartSupplier,
+  normalizeSupplierConfig,
   resolveSupplierOrderRequest,
   fetchWithTimeout,
   sanitizeLogText,
@@ -2732,23 +2734,39 @@ app.post('/api/admin/integrations/supplier', requireRole('super_admin'), (req, r
 
   if (!name) return res.status(400).json({ error: 'Supplier API name is required.' });
 
+  const normalized = normalizeSupplierConfig({
+    name,
+    enabled: enabled ? 1 : 0,
+    base_url: String(baseUrl).trim(),
+    auth_type: authType,
+    auth_header_name: authHeaderName,
+    api_key: apiKey,
+    api_secret: apiSecret,
+    endpoint_path: endpointPath,
+    test_endpoint_path: testEndpointPath,
+    balance_endpoint_path: balanceEndpointPath,
+    http_method: httpMethod,
+    payload_template: payloadTemplate,
+    network_map_json: JSON.stringify(networkMap),
+  });
+
   const info = db.prepare(
     `INSERT INTO supplier_apis (name, enabled, base_url, auth_type, auth_header_name, api_key, api_secret, endpoint_path, test_endpoint_path, balance_endpoint_path, http_method, payload_template, network_map_json, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    name,
-    enabled ? 1 : 0,
-    String(baseUrl).trim(),
-    authType,
-    authHeaderName,
-    apiKey,
-    apiSecret,
-    endpointPath,
-    testEndpointPath,
-    balanceEndpointPath,
-    httpMethod,
-    payloadTemplate,
-    JSON.stringify(networkMap),
+    normalized.name,
+    normalized.enabled ? 1 : 0,
+    normalized.base_url,
+    normalized.auth_type,
+    normalized.auth_header_name,
+    normalized.api_key,
+    normalized.api_secret,
+    normalized.endpoint_path,
+    normalized.test_endpoint_path,
+    normalized.balance_endpoint_path,
+    normalized.http_method,
+    normalized.payload_template,
+    normalized.network_map_json,
     new Date().toISOString()
   );
 
@@ -2764,6 +2782,22 @@ app.put('/api/admin/integrations/supplier/:id', requireRole('super_admin'), (req
     b.apiKey !== undefined && typeof b.apiKey === 'string' && !b.apiKey.includes('••••')
       ? String(b.apiKey).replace(/^Bearer\s+/i, '').trim()
       : existing.api_key;
+  const normalized = normalizeSupplierConfig({
+    name: b.name ?? existing.name,
+    enabled: b.enabled !== undefined ? (b.enabled ? 1 : 0) : existing.enabled,
+    base_url: b.baseUrl !== undefined ? String(b.baseUrl).trim() : existing.base_url,
+    auth_type: b.authType ?? existing.auth_type,
+    auth_header_name: b.authHeaderName ?? existing.auth_header_name,
+    api_key: incomingKey,
+    api_secret: b.apiSecret ?? existing.api_secret,
+    endpoint_path: b.endpointPath ?? existing.endpoint_path,
+    test_endpoint_path: b.testEndpointPath !== undefined ? String(b.testEndpointPath).trim() : existing.test_endpoint_path,
+    balance_endpoint_path: b.balanceEndpointPath !== undefined ? String(b.balanceEndpointPath).trim() : existing.balance_endpoint_path,
+    http_method: b.httpMethod ?? existing.http_method,
+    payload_template: b.payloadTemplate ?? existing.payload_template,
+    network_map_json: b.networkMap ? JSON.stringify(b.networkMap) : existing.network_map_json,
+  });
+
   db.prepare(
     `UPDATE supplier_apis SET
       name = ?, enabled = ?, base_url = ?, auth_type = ?, auth_header_name = ?,
@@ -2771,19 +2805,19 @@ app.put('/api/admin/integrations/supplier/:id', requireRole('super_admin'), (req
       payload_template = ?, network_map_json = ?, updated_at = ?
      WHERE id = ?`
   ).run(
-    b.name ?? existing.name,
-    b.enabled !== undefined ? (b.enabled ? 1 : 0) : existing.enabled,
-    b.baseUrl !== undefined ? String(b.baseUrl).trim() : existing.base_url,
-    b.authType ?? existing.auth_type,
-    b.authHeaderName ?? existing.auth_header_name,
-    incomingKey,
-    b.apiSecret ?? existing.api_secret,
-    b.endpointPath ?? existing.endpoint_path,
-    b.testEndpointPath !== undefined ? String(b.testEndpointPath).trim() : existing.test_endpoint_path,
-    b.balanceEndpointPath !== undefined ? String(b.balanceEndpointPath).trim() : existing.balance_endpoint_path,
-    b.httpMethod ?? existing.http_method,
-    b.payloadTemplate ?? existing.payload_template,
-    b.networkMap ? JSON.stringify(b.networkMap) : existing.network_map_json,
+    normalized.name,
+    normalized.enabled ? 1 : 0,
+    normalized.base_url,
+    normalized.auth_type,
+    normalized.auth_header_name,
+    normalized.api_key,
+    normalized.api_secret,
+    normalized.endpoint_path,
+    normalized.test_endpoint_path,
+    normalized.balance_endpoint_path,
+    normalized.http_method,
+    normalized.payload_template,
+    normalized.network_map_json,
     new Date().toISOString(),
     existing.id
   );
@@ -2881,7 +2915,7 @@ app.post('/api/admin/integrations/supplier/:id/test-order', requireRole('super_a
 
   const b = req.body || {};
   const envSupplierKey = String(process.env.ORDERMART_API_KEY || process.env.SUPPLIER_API_KEY || '').trim();
-  const s = {
+  const s = normalizeSupplierConfig({
     ...saved,
     base_url: b.baseUrl !== undefined ? String(b.baseUrl).trim() : saved.base_url,
     auth_type: b.authType ?? saved.auth_type,
@@ -2895,7 +2929,7 @@ app.post('/api/admin/integrations/supplier/:id/test-order', requireRole('super_a
     http_method: b.httpMethod ?? saved.http_method,
     payload_template: b.payloadTemplate ?? saved.payload_template,
     network_map_json: b.networkMap ? JSON.stringify(b.networkMap) : saved.network_map_json,
-  };
+  });
 
   if (!s.base_url) return res.status(400).json({ ok: false, message: 'Enter a Base URL first.' });
   const secrets = [s.api_key, s.api_secret];
@@ -2914,7 +2948,14 @@ app.post('/api/admin/integrations/supplier/:id/test-order', requireRole('super_a
     order_code: `TEST-${generateCode('', 8)}`,
   };
 
-  const { method, fullUrl, headers, bodyStr, mappedNetwork } = resolveSupplierOrderRequest(s, sampleOrder);
+  const isOrderMart = isOrderMartSupplier(s);
+  const useSafePrecheck = isOrderMart && b.dryRun !== false;
+  const resolvedReq = resolveSupplierOrderRequest(
+    useSafePrecheck ? { ...s, endpoint_path: '/orders/precheck', http_method: 'POST' } : s,
+    sampleOrder
+  );
+  const { method, fullUrl, headers, bodyStr, mappedNetwork } = resolvedReq;
+  const liveOrderUrl = joinSupplierUrl(s.base_url, s.endpoint_path || '/orders');
   if (!mappedNetwork) {
     return res.status(400).json({ ok: false, url: fullUrl, message: `No network code mapped for ${sampleOrder.network}.` });
   }
@@ -2934,7 +2975,24 @@ app.post('/api/admin/integrations/supplier/:id/test-order', requireRole('super_a
     );
     const rawResponse = await r.text();
     const safeResponse = sanitizeLogText(rawResponse, secrets);
-    const statusText = `Order Endpoint (${method} ${fullUrl}) -> HTTP ${r.status} (${r.ok ? 'Accepted' : 'Rejected'})`;
+    let parsedRes = null;
+    try {
+      parsedRes = JSON.parse(rawResponse);
+    } catch {
+      parsedRes = null;
+    }
+
+    let statusText = `Order Endpoint (${method} ${fullUrl}) -> HTTP ${r.status} (${r.ok ? 'Accepted' : 'Rejected'})`;
+    if (useSafePrecheck && r.ok && parsedRes?.success) {
+      const preItem = parsedRes?.data?.results?.[0];
+      if (preItem?.ready) {
+        statusText = `Connected! OrderMart Precheck HTTP ${r.status} passed (${preItem.bundle} @ GHS ${preItem.price}). Live orders use POST ${liveOrderUrl}`;
+      } else if (preItem?.error?.message) {
+        statusText = `Connected! OrderMart Precheck HTTP ${r.status} verified payload & route — Vendor note: ${preItem.error.message}. Live orders use POST ${liveOrderUrl}`;
+      } else {
+        statusText = `Connected! OrderMart Precheck HTTP ${r.status} passed. Live orders use POST ${liveOrderUrl}`;
+      }
+    }
 
     db.prepare('UPDATE supplier_apis SET last_test_status = ?, last_test_at = ? WHERE id = ?').run(
       statusText,

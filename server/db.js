@@ -341,6 +341,38 @@ export function initDatabase() {
   if (!piCols.includes('verified_at')) db.exec("ALTER TABLE payment_intents ADD COLUMN verified_at TEXT DEFAULT '';");
   if (!piCols.includes('result_json')) db.exec("ALTER TABLE payment_intents ADD COLUMN result_json TEXT DEFAULT '{}';");
 
+  // Auto-upgrade legacy OrderMart supplier configs from broken /bundle/purchase (404) to OrderMart v1 /orders
+  db.prepare(
+    `UPDATE supplier_apis
+     SET endpoint_path = '/orders'
+     WHERE LOWER(base_url) LIKE '%ordermartgh.com%'
+       AND LOWER(TRIM(endpoint_path)) IN ('', '/bundle/purchase', '/api/v1/bundle/purchase')`
+  ).run();
+  db.prepare(
+    `UPDATE supplier_apis
+     SET test_endpoint_path = '/bundles'
+     WHERE LOWER(base_url) LIKE '%ordermartgh.com%'
+       AND TRIM(COALESCE(test_endpoint_path, '')) = ''`
+  ).run();
+  db.prepare(
+    `UPDATE supplier_apis
+     SET balance_endpoint_path = '/balance'
+     WHERE LOWER(base_url) LIKE '%ordermartgh.com%'
+       AND TRIM(COALESCE(balance_endpoint_path, '')) = ''`
+  ).run();
+  db.prepare(
+    `UPDATE supplier_apis
+     SET payload_template = '{"phone_number":"{{phone}}","bundle":"{{bundle_code}}","reference":"{{reference}}"}'
+     WHERE LOWER(base_url) LIKE '%ordermartgh.com%'
+       AND payload_template LIKE '%"network":"{{network_code}}"%'`
+  ).run();
+  db.prepare(
+    `UPDATE supplier_apis
+     SET network_map_json = '{"MTN":"MTN","TELECEL":"TELECEL","AT - iShare":"AT","AT - BigTime":"ATBT"}'
+     WHERE LOWER(base_url) LIKE '%ordermartgh.com%'
+       AND (network_map_json LIKE '%"ishare"%' OR network_map_json LIKE '%"mtn"%')`
+  ).run();
+
   seedInitialData();
 }
 
@@ -483,9 +515,9 @@ function seedInitialData() {
   const supplierCount = db.prepare('SELECT COUNT(*) as c FROM supplier_apis').get().c;
   if (supplierCount === 0) {
     db.prepare(
-      `INSERT INTO supplier_apis (name, enabled, base_url, auth_type, auth_header_name, api_key, endpoint_path, http_method, updated_at)
-       VALUES (?, 0, ?, 'bearer', 'Authorization', '', '/api/v1/bundle/purchase', 'POST', ?)`
-    ).run('Primary Telecom Supplier API', 'https://api.example-supplier.com', now);
+      `INSERT INTO supplier_apis (name, enabled, base_url, auth_type, auth_header_name, api_key, endpoint_path, test_endpoint_path, balance_endpoint_path, http_method, payload_template, network_map_json, updated_at)
+       VALUES (?, 0, ?, 'x-api-key', 'Authorization', '', '/orders', '/bundles', '/balance', 'POST', '{"phone_number":"{{phone}}","bundle":"{{bundle_code}}","reference":"{{reference}}"}', '{"MTN":"MTN","TELECEL":"TELECEL","AT - iShare":"AT","AT - BigTime":"ATBT"}', ?)`
+    ).run('OrderMart GH', 'https://ordermartgh.com/api/v1', now);
   }
 
   // 5. Ensure fresh Super Admin account exists (boss@bossbundle.com / BossAdmin@2026)
