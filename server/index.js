@@ -34,6 +34,11 @@ import {
   processAwaitingApprovalQueue,
 } from './settlement.js';
 import { getMessagingConfig, notifyCustomerEvent } from './services/notifications.js';
+import {
+  clearNetworkMonitorCache,
+  getNetworkMonitorStatus,
+  sanitizePublicNetworkStatus,
+} from './services/networkMonitor.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 initDatabase();
@@ -141,6 +146,28 @@ function resolveWhatsappChannelUrl(rawValue, fallbackPhone = '0536072060') {
 // ==========================================
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'BOSS_BUNDLE', timestamp: new Date().toISOString() });
+});
+
+app.get('/api/network-status', async (req, res) => {
+  try {
+    const authUser = getAuthUser(req);
+    const isAdmin = authUser?.role === 'super_admin';
+    const forceRefresh = isAdmin && (req.query.refresh === '1' || req.query.refresh === 'true');
+    const status = await getNetworkMonitorStatus(forceRefresh);
+    res.json(sanitizePublicNetworkStatus(status, isAdmin));
+  } catch (err) {
+    res.status(200).json({
+      hasAlert: false,
+      overallStatus: 'operational',
+      severity: 'ok',
+      affectedNetworks: [],
+      networks: {},
+      headline: 'All Telecom Networks Operating Normally',
+      message: '',
+      reassurancePoints: [],
+      checkedAt: new Date().toISOString(),
+    });
+  }
 });
 
 app.get('/api/public/config', (_req, res) => {
@@ -3037,6 +3064,7 @@ app.put('/api/admin/settings', requireRole('super_admin'), (req, res) => {
     }
     upsert.run(k, val);
   }
+  clearNetworkMonitorCache();
   res.json({ ok: true, settings: getSettingsMap() });
 });
 
@@ -3118,5 +3146,10 @@ if (process.env.BOSS_BUNDLE_NO_LISTEN !== '1') {
         console.error('Awaiting-approval retry scheduler error:', err?.message || err);
       });
     }, 60 * 1000);
+    setInterval(() => {
+      getNetworkMonitorStatus(true).catch((err) => {
+        console.error('Network monitor refresh error:', err?.message || err);
+      });
+    }, 5 * 60 * 1000);
   });
 }
