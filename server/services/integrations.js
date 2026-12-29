@@ -543,6 +543,8 @@ export function joinSupplierUrl(baseUrl, pathPart = '') {
 export function extractBalanceNumber(payload) {
   if (!payload || typeof payload !== 'object') return null;
   const candidates = [
+    payload.data?.available_to_spend,
+    payload.available_to_spend,
     payload.balance,
     payload.wallet_balance,
     payload.walletBalance,
@@ -576,10 +578,10 @@ export function classifyVendorResponse(httpStatus, ok, responseText) {
     parsed = null;
   }
 
-  // 1. Detect OrderMart / vendor "Not approved yet" / "left out" / 0 orders / GHS 0.00 (even on HTTP 200)
+  // 1. Detect OrderMart / vendor "Not approved yet" / "NEW_NUMBER" / "left out" / 0 orders / GHS 0.00
   const serializedLower = parsed ? JSON.stringify(parsed).toLowerCase() : rawLower;
   const mentionsNotApproved =
-    /not approved yet|needs?\s*mtn\s*approval|not approved|unapproved|left out/i.test(serializedLower);
+    /not approved yet|needs?\s*mtn\s*approval|not approved|not_approved|unapproved|left out|new_number|number_not_validated/i.test(serializedLower);
 
   const countFields = parsed && typeof parsed === 'object'
     ? [
@@ -753,28 +755,80 @@ export async function refundPaystackTransaction(reference, amountGhs, merchantNo
   }
 }
 
+export function isOrderMartSupplier(supplier) {
+  const base = String(supplier?.base_url || '').toLowerCase();
+  return base.includes('ordermartgh.com');
+}
+
+export function normalizeSupplierConfig(supplier) {
+  if (!supplier || !isOrderMartSupplier(supplier)) return supplier;
+  const out = { ...supplier };
+
+  const rawEndpoint = String(out.endpoint_path || '').trim().toLowerCase();
+  if (!rawEndpoint || rawEndpoint === '/bundle/purchase' || rawEndpoint === '/api/v1/bundle/purchase') {
+    out.endpoint_path = '/orders';
+  }
+  if (!String(out.test_endpoint_path || '').trim()) {
+    out.test_endpoint_path = '/bundles';
+  }
+  if (!String(out.balance_endpoint_path || '').trim()) {
+    out.balance_endpoint_path = '/balance';
+  }
+
+  let parsedMap = {};
+  try {
+    parsedMap = JSON.parse(out.network_map_json || '{}') || {};
+  } catch {
+    parsedMap = {};
+  }
+  if (
+    !parsedMap.MTN ||
+    parsedMap.MTN === 'mtn' ||
+    parsedMap['AT - iShare'] === 'ishare' ||
+    parsedMap['AT - BigTime'] === 'bigtime' ||
+    parsedMap.TELECEL === 'telecel'
+  ) {
+    out.network_map_json = JSON.stringify({
+      MTN: 'MTN',
+      TELECEL: 'TELECEL',
+      'AT - iShare': 'AT',
+      'AT - BigTime': 'ATBT',
+    });
+  }
+
+  const tpl = String(out.payload_template || '').trim();
+  if (!tpl || (!tpl.includes('"phone_number"') && !tpl.includes('"bundle"'))) {
+    out.payload_template = '{"phone_number":"{{phone}}","bundle":"{{bundle_code}}","reference":"{{reference}}"}';
+  }
+  return out;
+}
+
 export function resolveSupplierOrderRequest(supplier, order, attemptReference = null) {
-  const networkMap = JSON.parse(supplier.network_map_json || '{}');
+  const normalizedSupplier = normalizeSupplierConfig(supplier);
+  const networkMap = JSON.parse(normalizedSupplier.network_map_json || '{}');
   const mappedNetwork = networkMap[order.network] || '';
   const ref = attemptReference || order.order_code;
+  const bundlePrefix = mappedNetwork || order.network || '';
+  const bundleCode = `${bundlePrefix}-${order.volume_gb}GB`;
 
   const applyVars = (tpl) =>
     String(tpl || '')
       .replaceAll('{{network}}', order.network)
       .replaceAll('{{network_code}}', mappedNetwork || order.network)
+      .replaceAll('{{bundle_code}}', bundleCode)
       .replaceAll('{{volume_gb}}', String(order.volume_gb))
       .replaceAll('{{volume_mb}}', String(Number(order.volume_gb) * 1000))
       .replaceAll('{{package_label}}', order.package_label)
       .replaceAll('{{phone}}', order.beneficiary_phone)
       .replaceAll('{{reference}}', ref);
 
-  const method = (supplier.http_method || 'POST').toUpperCase();
-  const bodyStr = applyVars(supplier.payload_template || '{}');
-  const resolvedEndpoint = applyVars(supplier.endpoint_path || '/orders');
-  const headers = buildSupplierAuthHeaders(supplier, method !== 'GET');
-  const fullUrl = joinSupplierUrl(supplier.base_url, resolvedEndpoint);
+  const method = (normalizedSupplier.http_method || 'POST').toUpperCase();
+  const bodyStr = applyVars(normalizedSupplier.payload_template || '{}');
+  const resolvedEndpoint = applyVars(normalizedSupplier.endpoint_path || '/orders');
+  const headers = buildSupplierAuthHeaders(normalizedSupplier, method !== 'GET');
+  const fullUrl = joinSupplierUrl(normalizedSupplier.base_url, resolvedEndpoint);
 
-  return { method, fullUrl, headers, bodyStr, mappedNetwork, ref };
+  return { method, fullUrl, headers, bodyStr, mappedNetwork, bundleCode, ref, supplier: normalizedSupplier };
 }
 
 async function checkSupplierWalletBalance(supplier, requiredCost, secrets) {
@@ -824,36 +878,36 @@ export function getActiveSupplier() {
   const envKey = String(process.env.ORDERMART_API_KEY || process.env.SUPPLIER_API_KEY || '').trim();
   const envBase = String(process.env.SUPPLIER_BASE_URL || '').trim();
   if (row) {
-    return {
+    return normalizeSupplierConfig({
       ...row,
       base_url: row.base_url || envBase || 'https://ordermartgh.com/api/v1',
       api_key: String(row.api_key || envKey || '').trim(),
       envConfigured: Boolean(!row.api_key && envKey),
-    };
+    });
   }
   if (envKey) {
     const first = db.prepare('SELECT * FROM supplier_apis ORDER BY id ASC LIMIT 1').get();
-    return {
+    return normalizeSupplierConfig({
       id: first?.id || 1,
       name: first?.name || 'OrderMart GH',
       enabled: 1,
       base_url: envBase || first?.base_url || 'https://ordermartgh.com/api/v1',
-      auth_type: first?.auth_type || 'bearer',
+      auth_type: first?.auth_type || 'x-api-key',
       auth_header_name: first?.auth_header_name || 'Authorization',
       api_key: envKey,
       api_secret: first?.api_secret || '',
-      endpoint_path: first?.endpoint_path || '/bundle/purchase',
+      endpoint_path: first?.endpoint_path || '/orders',
       test_endpoint_path: first?.test_endpoint_path || '/bundles',
       balance_endpoint_path: first?.balance_endpoint_path || '/balance',
       http_method: first?.http_method || 'POST',
       payload_template:
         first?.payload_template ||
-        '{"network":"{{network_code}}","volume":"{{volume_gb}}","phone":"{{phone}}","reference":"{{reference}}"}',
+        '{"phone_number":"{{phone}}","bundle":"{{bundle_code}}","reference":"{{reference}}"}',
       network_map_json:
         first?.network_map_json ||
-        '{"AT - iShare":"ishare","TELECEL":"telecel","MTN":"mtn","AT - BigTime":"bigtime"}',
+        '{"MTN":"MTN","TELECEL":"TELECEL","AT - iShare":"AT","AT - BigTime":"ATBT"}',
       envConfigured: true,
-    };
+    });
   }
   return null;
 }
