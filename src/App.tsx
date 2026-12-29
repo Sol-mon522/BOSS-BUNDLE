@@ -26,7 +26,7 @@ import {
   Search,
 } from 'lucide-react';
 import { api, getToken, setToken } from './lib/api';
-import { DataPackage, PublicConfig, ThemeMode, User } from './types';
+import { DataPackage, NetworkMonitorStatus, PublicConfig, ThemeMode, User } from './types';
 import { getSavedTheme, getThemeClasses, saveTheme } from './lib/theme';
 import { WelcomePage } from './pages/WelcomePage';
 import { AuthPage } from './pages/AuthPage';
@@ -47,6 +47,7 @@ import { PackageGrid } from './components/PackageGrid';
 import { TopTickerBar } from './components/TopTickerBar';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
 import { OrderTrackerModal, OrderTrackerPanel } from './components/OrderTracker';
+import { NetworkStatusBanner, NetworkStatusPopup } from './components/NetworkStatusPopup';
 import {
   AddFundsModal,
   BuyBundleModal,
@@ -122,6 +123,9 @@ export function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [userNotifications, setUserNotifications] = useState<any[]>([]);
   const [unreadNotifCount, setUnreadNotifCount] = useState(0);
+  const [networkStatus, setNetworkStatus] = useState<NetworkMonitorStatus | null>(null);
+  const [networkPopupOpen, setNetworkPopupOpen] = useState(false);
+  const [forceNetworkPopupOnLogin, setForceNetworkPopupOnLogin] = useState(false);
 
   function navigate(path: string) {
     window.history.pushState({}, '', path);
@@ -151,8 +155,36 @@ export function App() {
     }
     const pkgRes = await api<{ packages: DataPackage[] }>('/api/packages').catch(() => ({ packages: [] }));
     setPackages(pkgRes.packages || []);
+    const netRes = await api<NetworkMonitorStatus>('/api/network-status').catch(() => null);
+    if (netRes) setNetworkStatus(netRes);
     setRefreshTrigger((t) => t + 1);
     setAuthChecked(true);
+  }
+
+  useEffect(() => {
+    if (!user || user.role === 'super_admin' || !networkStatus?.hasAlert) return;
+    const ackKey = `boss_bundle_net_ack_${user.id}_${networkStatus.incidentKey}`;
+    let alreadyAcked = false;
+    try {
+      alreadyAcked = sessionStorage.getItem(ackKey) === '1';
+    } catch {
+      alreadyAcked = false;
+    }
+    if (forceNetworkPopupOnLogin || !alreadyAcked) {
+      setNetworkPopupOpen(true);
+      if (forceNetworkPopupOnLogin) setForceNetworkPopupOnLogin(false);
+    }
+  }, [user?.id, networkStatus?.hasAlert, networkStatus?.incidentKey, forceNetworkPopupOnLogin]);
+
+  function acknowledgeNetworkPopup() {
+    if (user && networkStatus?.incidentKey) {
+      try {
+        sessionStorage.setItem(`boss_bundle_net_ack_${user.id}_${networkStatus.incidentKey}`, '1');
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setNetworkPopupOpen(false);
   }
 
   useEffect(() => {
@@ -190,6 +222,7 @@ export function App() {
         currentUser={user}
         onAuthenticated={(u) => {
           setUser(u);
+          setForceNetworkPopupOnLogin(true);
           refreshUserAndData();
         }}
         onExitAdmin={() => {
@@ -271,6 +304,7 @@ export function App() {
         onBackToWelcome={!isDirectAuthPath ? () => setShowAuthScreen(false) : undefined}
         onAuthenticated={(u) => {
           setUser(u);
+          setForceNetworkPopupOnLogin(true);
           refreshUserAndData();
         }}
         onGoAdmin={() => navigate('/admin')}
@@ -488,6 +522,10 @@ export function App() {
 
         {/* Page Body */}
         <main className="flex-1 p-4 lg:p-7 max-w-[1400px] w-full mx-auto space-y-5">
+          {networkStatus?.hasAlert && (
+            <NetworkStatusBanner status={networkStatus} onOpenPopup={() => setNetworkPopupOpen(true)} />
+          )}
+
           {toast && (
             <div
               className={`p-3.5 rounded-xl text-xs font-bold border shadow-sm ${
@@ -689,6 +727,16 @@ export function App() {
         theme={theme}
         isAuthenticated
         onClose={() => setTrackerOpen(false)}
+      />
+
+      <NetworkStatusPopup
+        open={networkPopupOpen}
+        status={networkStatus}
+        theme={theme}
+        whatsappUrl={config.whatsappChannelUrl || config.communityWhatsappUrl}
+        supportPhone={config.whatsappChannelPhone || config.supportPhone || '0536072060'}
+        onAcknowledge={acknowledgeNetworkPopup}
+        onOpenTrackOrder={() => setSection('track')}
       />
 
       {notifOpen && (

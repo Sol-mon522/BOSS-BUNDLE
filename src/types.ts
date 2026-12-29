@@ -97,3 +97,30 @@ export interface StoreInfo {
   status: string;
   admin_approved: number;
 }
+
+export interface NetworkChannelStatus {
+  status: 'operational' | 'delayed' | 'degraded' | 'maintenance' | 'outage';
+  label: string;
+  detail?: string;
+}
+
+export interface NetworkMonitorStatus {
+  hasAlert: boolean;
+  mode?: string;
+  overallStatus: 'operational' | 'delayed' | 'degraded' | 'maintenance' | 'outage';
+  severity: 'ok' | 'info' | 'warning' | 'critical';
+  supplierName: string;
+  supplierOrigin?: string;
+  supplierReachable?: boolean;
+  supplierSpeedNotice?: string;
+  sampleDelays?: string[];
+  affectedNetworks: string[];
+  networks: Record<string, NetworkChannelStatus>;
+  headline: string;
+  message: string;
+  reassurancePoints: string[];
+  incidentKey: string;
+  checkedAt: string;
+  adminDetails?: string;
+  rawSignals?: Record<string, any>;
+}
