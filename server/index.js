@@ -2539,9 +2539,12 @@ app.get('/api/admin/integrations', requireRole('super_admin'), (_req, res) => {
         config: cfg,
       };
     });
-  const suppliers = db.prepare('SELECT * FROM supplier_apis ORDER BY id ASC').all().map((s) => ({
+  const envSupplierKey = String(process.env.ORDERMART_API_KEY || process.env.SUPPLIER_API_KEY || '').trim();
+  const suppliers = db.prepare('SELECT * FROM supplier_apis ORDER BY id ASC').all().map((s, idx) => ({
     ...s,
-    enabled: Boolean(s.enabled),
+    enabled: Boolean(s.enabled || (idx === 0 && envSupplierKey)),
+    api_key: s.api_key || (idx === 0 && envSupplierKey ? `${envSupplierKey.slice(0, 10)}••••••••` : ''),
+    envConfigured: Boolean(idx === 0 && !s.api_key && envSupplierKey),
     network_map: JSON.parse(s.network_map_json || '{}'),
   }));
   const settings = getSettingsMap();
@@ -2757,6 +2760,10 @@ app.put('/api/admin/integrations/supplier/:id', requireRole('super_admin'), (req
   if (!existing) return res.status(404).json({ error: 'Supplier API not found' });
 
   const b = req.body || {};
+  const incomingKey =
+    b.apiKey !== undefined && typeof b.apiKey === 'string' && !b.apiKey.includes('••••')
+      ? String(b.apiKey).replace(/^Bearer\s+/i, '').trim()
+      : existing.api_key;
   db.prepare(
     `UPDATE supplier_apis SET
       name = ?, enabled = ?, base_url = ?, auth_type = ?, auth_header_name = ?,
@@ -2769,7 +2776,7 @@ app.put('/api/admin/integrations/supplier/:id', requireRole('super_admin'), (req
     b.baseUrl !== undefined ? String(b.baseUrl).trim() : existing.base_url,
     b.authType ?? existing.auth_type,
     b.authHeaderName ?? existing.auth_header_name,
-    b.apiKey ?? existing.api_key,
+    incomingKey,
     b.apiSecret ?? existing.api_secret,
     b.endpointPath ?? existing.endpoint_path,
     b.testEndpointPath !== undefined ? String(b.testEndpointPath).trim() : existing.test_endpoint_path,
@@ -2793,12 +2800,16 @@ app.post('/api/admin/integrations/supplier/:id/test', requireRole('super_admin')
   if (!saved) return res.status(404).json({ error: 'Supplier API not found' });
 
   const b = req.body || {};
+  const envSupplierKey = String(process.env.ORDERMART_API_KEY || process.env.SUPPLIER_API_KEY || '').trim();
   const s = {
     ...saved,
     base_url: b.baseUrl !== undefined ? String(b.baseUrl).trim() : saved.base_url,
     auth_type: b.authType ?? saved.auth_type,
     auth_header_name: b.authHeaderName ?? saved.auth_header_name,
-    api_key: b.apiKey ?? saved.api_key,
+    api_key:
+      b.apiKey !== undefined && typeof b.apiKey === 'string' && !b.apiKey.includes('••••')
+        ? String(b.apiKey).replace(/^Bearer\s+/i, '').trim()
+        : saved.api_key || envSupplierKey,
     api_secret: b.apiSecret ?? saved.api_secret,
     endpoint_path: b.endpointPath ?? saved.endpoint_path,
     test_endpoint_path: b.testEndpointPath !== undefined ? String(b.testEndpointPath).trim() : saved.test_endpoint_path,
@@ -2869,12 +2880,16 @@ app.post('/api/admin/integrations/supplier/:id/test-order', requireRole('super_a
   if (!saved) return res.status(404).json({ error: 'Supplier API not found' });
 
   const b = req.body || {};
+  const envSupplierKey = String(process.env.ORDERMART_API_KEY || process.env.SUPPLIER_API_KEY || '').trim();
   const s = {
     ...saved,
     base_url: b.baseUrl !== undefined ? String(b.baseUrl).trim() : saved.base_url,
     auth_type: b.authType ?? saved.auth_type,
     auth_header_name: b.authHeaderName ?? saved.auth_header_name,
-    api_key: b.apiKey ?? saved.api_key,
+    api_key:
+      b.apiKey !== undefined && typeof b.apiKey === 'string' && !b.apiKey.includes('••••')
+        ? String(b.apiKey).replace(/^Bearer\s+/i, '').trim()
+        : saved.api_key || envSupplierKey,
     api_secret: b.apiSecret ?? saved.api_secret,
     endpoint_path: b.endpointPath ?? saved.endpoint_path,
     http_method: b.httpMethod ?? saved.http_method,
