@@ -819,6 +819,45 @@ async function checkSupplierWalletBalance(supplier, requiredCost, secrets) {
   }
 }
 
+export function getActiveSupplier() {
+  const row = db.prepare('SELECT * FROM supplier_apis WHERE enabled = 1 ORDER BY id ASC LIMIT 1').get();
+  const envKey = String(process.env.ORDERMART_API_KEY || process.env.SUPPLIER_API_KEY || '').trim();
+  const envBase = String(process.env.SUPPLIER_BASE_URL || '').trim();
+  if (row) {
+    return {
+      ...row,
+      base_url: row.base_url || envBase || 'https://ordermartgh.com/api/v1',
+      api_key: String(row.api_key || envKey || '').trim(),
+      envConfigured: Boolean(!row.api_key && envKey),
+    };
+  }
+  if (envKey) {
+    const first = db.prepare('SELECT * FROM supplier_apis ORDER BY id ASC LIMIT 1').get();
+    return {
+      id: first?.id || 1,
+      name: first?.name || 'OrderMart GH',
+      enabled: 1,
+      base_url: envBase || first?.base_url || 'https://ordermartgh.com/api/v1',
+      auth_type: first?.auth_type || 'bearer',
+      auth_header_name: first?.auth_header_name || 'Authorization',
+      api_key: envKey,
+      api_secret: first?.api_secret || '',
+      endpoint_path: first?.endpoint_path || '/bundle/purchase',
+      test_endpoint_path: first?.test_endpoint_path || '/bundles',
+      balance_endpoint_path: first?.balance_endpoint_path || '/balance',
+      http_method: first?.http_method || 'POST',
+      payload_template:
+        first?.payload_template ||
+        '{"network":"{{network_code}}","volume":"{{volume_gb}}","phone":"{{phone}}","reference":"{{reference}}"}',
+      network_map_json:
+        first?.network_map_json ||
+        '{"AT - iShare":"ishare","TELECEL":"telecel","MTN":"mtn","AT - BigTime":"bigtime"}',
+      envConfigured: true,
+    };
+  }
+  return null;
+}
+
 /**
  * Dispatch an order to the active Data Bundle Supplier API (or sandbox/manual queue).
  */
@@ -838,7 +877,7 @@ export async function dispatchOrderToSupplier(order, options = {}) {
     };
   }
 
-  const supplier = db.prepare('SELECT * FROM supplier_apis WHERE enabled = 1 ORDER BY id ASC LIMIT 1').get();
+  const supplier = getActiveSupplier();
   const shouldUseSupplierApi = Boolean(
     supplier &&
       supplier.base_url &&
