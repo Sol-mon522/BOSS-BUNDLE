@@ -16,6 +16,25 @@ export function getPaystackCredentials(dbCfg = {}) {
   };
 }
 
+export function getHubtelCredentials(dbCfg = {}) {
+  const clientId = String(process.env.HUBTEL_CLIENT_ID || dbCfg.clientId || '').trim();
+  const clientSecret = String(process.env.HUBTEL_CLIENT_SECRET || dbCfg.clientSecret || '').trim();
+  const merchantAccountNumber = String(process.env.HUBTEL_MERCHANT_ACCOUNT || dbCfg.merchantAccountNumber || '').trim();
+  const webhookSecret = String(process.env.HUBTEL_WEBHOOK_SECRET || dbCfg.webhookSecret || '').trim();
+  return {
+    clientId,
+    clientSecret,
+    merchantAccountNumber,
+    webhookSecret,
+    hasLiveCreds: Boolean(clientId && clientSecret && merchantAccountNumber),
+    envConfigured: Boolean(
+      String(process.env.HUBTEL_CLIENT_ID || '').trim() ||
+        String(process.env.HUBTEL_CLIENT_SECRET || '').trim() ||
+        String(process.env.HUBTEL_MERCHANT_ACCOUNT || '').trim()
+    ),
+  };
+}
+
 export function getGateway(provider) {
   const row = db.prepare('SELECT * FROM payment_gateways WHERE provider = ?').get(provider);
   if (!row) return null;
@@ -32,6 +51,22 @@ export function getGateway(provider) {
         secretKey: creds.secretKey,
         webhookSecret: creds.webhookSecret,
         currency: creds.currency,
+      },
+      envConfigured: creds.envConfigured,
+    };
+  }
+  if (provider === 'hubtel') {
+    const creds = getHubtelCredentials(dbCfg);
+    return {
+      ...row,
+      enabled: creds.hasLiveCreds ? 1 : row.enabled,
+      mode: creds.hasLiveCreds ? 'live' : row.mode,
+      config: {
+        ...dbCfg,
+        clientId: creds.clientId,
+        clientSecret: creds.clientSecret,
+        merchantAccountNumber: creds.merchantAccountNumber,
+        webhookSecret: creds.webhookSecret,
       },
       envConfigured: creds.envConfigured,
     };
@@ -62,14 +97,27 @@ export function getEnabledGatewaysPublic() {
           supportsDirectMomo: true,
         };
       }
+      if (r.provider === 'hubtel') {
+        const creds = getHubtelCredentials(cfg);
+        const enabled = Boolean(r.enabled || creds.hasLiveCreds);
+        if (!enabled) return null;
+        return {
+          provider: r.provider,
+          display_name: r.display_name,
+          mode: creds.hasLiveCreds ? 'live' : r.mode,
+          publicKey: '',
+          hasLiveKeys: creds.hasLiveCreds,
+          supportsDirectMomo: true,
+        };
+      }
       if (!r.enabled) return null;
       return {
         provider: r.provider,
         display_name: r.display_name,
         mode: r.mode,
         publicKey: cfg.publicKey || '',
-        hasLiveKeys: Boolean(cfg.secretKey || cfg.apiKey || (cfg.clientId && cfg.clientSecret)),
-        supportsDirectMomo: r.provider === 'hubtel',
+        hasLiveKeys: Boolean(cfg.secretKey || cfg.apiKey),
+        supportsDirectMomo: false,
       };
     })
     .filter(Boolean);
@@ -217,36 +265,70 @@ export async function initializePayment({ provider, email, amount, reference, ca
     }
   }
 
-  // HUBTEL ONLINE CHECKOUT (Ghana Mobile Money)
+  // HUBTEL ONLINE CHECKOUT (https://payproxyapi.hubtel.com/items/initiate)
   if (provider === 'hubtel') {
     if (cfg.clientId && cfg.clientSecret && cfg.merchantAccountNumber) {
       const auth = Buffer.from(`${cfg.clientId}:${cfg.clientSecret}`).toString('base64');
-      const res = await fetchWithTimeout('https://payproxyapi.hubtel.com/items/initiate', {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${auth}`,
-          'Content-Type': 'application/json',
+      const clientReference = String(reference || '').trim().slice(0, 32);
+      const hubtelPayload = {
+        totalAmount: Number(Number(amount).toFixed(2)),
+        description: String(metadata.description || `BOSS_BUNDLE Payment (${clientReference})`).slice(0, 250),
+        callbackUrl: webhookUrl || callbackUrl,
+        returnUrl: callbackUrl,
+        cancellationUrl: metadata.cancellationUrl || callbackUrl,
+        merchantAccountNumber: String(cfg.merchantAccountNumber).trim(),
+        clientReference,
+      };
+      if (metadata.payeeName || metadata.fullName) {
+        hubtelPayload.payeeName = String(metadata.payeeName || metadata.fullName).trim();
+      }
+      const payeePhone = normalizeGhanaMomoPhone(metadata.momoPhone || metadata.phone || '');
+      if (payeePhone) {
+        hubtelPayload.payeeMobileNumber = payeePhone;
+      }
+      if (email || metadata.buyerEmail) {
+        hubtelPayload.payeeEmail = String(email || metadata.buyerEmail).trim();
+      }
+
+      const res = await fetchWithTimeout(
+        'https://payproxyapi.hubtel.com/items/initiate',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${auth}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(hubtelPayload),
         },
-        body: JSON.stringify({
-          totalAmount: Number(Number(amount).toFixed(2)),
-          description: metadata.description || `BOSS_BUNDLE Payment (${reference})`,
-          callbackUrl: webhookUrl || callbackUrl,
-          returnUrl: callbackUrl,
-          cancellationUrl: callbackUrl,
-          merchantAccountNumber: cfg.merchantAccountNumber,
-          clientReference: reference,
-        }),
-      }, 15000);
+        15000
+      );
       const data = await res.json().catch(() => ({}));
-      logApiActivity('payment', 'hubtel', '/items/initiate', res.status, Boolean(res.ok && data.responseCode === '0000'), data.message || `HTTP ${res.status}`);
-      if (!res.ok || (data.responseCode && data.responseCode !== '0000')) {
-        throw new Error(data.message || 'Hubtel Mobile Money initialization failed');
+      const checkoutUrl = data.data?.checkoutUrl || data.data?.checkoutDirectUrl || '';
+      const ok = Boolean(res.ok && data.responseCode === '0000' && checkoutUrl);
+      logApiActivity(
+        'payment',
+        'hubtel',
+        '/items/initiate',
+        res.status,
+        ok,
+        sanitizeLogText(data.message || data.responseCode || `HTTP ${res.status}`, [cfg.clientId, cfg.clientSecret])
+      );
+      if (!ok) {
+        throw new Error(data.message || data.errors?.[0] || `Hubtel Online Checkout initialization failed (HTTP ${res.status})`);
       }
       return {
         mode: 'hubtel_live',
-        authorizationUrl: data.data?.checkoutUrl || data.data?.checkoutDirectUrl || '',
-        reference,
+        authorizationUrl: checkoutUrl,
+        checkoutUrl,
+        checkoutDirectUrl: data.data?.checkoutDirectUrl || '',
+        checkoutId: data.data?.checkoutId || '',
+        reference: clientReference,
       };
+    }
+
+    if (cfg.clientId || cfg.clientSecret || cfg.merchantAccountNumber) {
+      throw new Error('Hubtel configuration is incomplete: Client ID, Client Secret, and Merchant Account Number are all required.');
     }
 
     logApiActivity('payment', 'hubtel', '/sandbox/initialize', 200, true, `Hubtel sandbox checkout ready for ${reference}`);
@@ -354,21 +436,40 @@ export async function verifyExternalPayment(provider, reference) {
   if (provider === 'hubtel' && cfg.clientId && cfg.clientSecret && cfg.merchantAccountNumber) {
     const auth = Buffer.from(`${cfg.clientId}:${cfg.clientSecret}`).toString('base64');
     const url = `https://api-txnstatus.hubtel.com/transactions/${encodeURIComponent(cfg.merchantAccountNumber)}/status?clientReference=${encodeURIComponent(reference)}`;
-    const res = await fetchWithTimeout(url, {
-      headers: { Authorization: `Basic ${auth}` },
-    }, 15000);
+    const res = await fetchWithTimeout(
+      url,
+      {
+        headers: {
+          Authorization: `Basic ${auth}`,
+          Accept: 'application/json',
+        },
+      },
+      15000
+    );
     const data = await res.json().catch(() => ({}));
-    const statusStr = String(data.data?.status || '').toLowerCase();
-    const ok = res.ok && (data.responseCode === '0000' || statusStr === 'paid' || statusStr === 'success');
-    logApiActivity('payment', 'hubtel', '/transactions/status', res.status, ok, data.message || statusStr || 'Checked');
+    const payloadData = data.data || data.Data || {};
+    const statusStr = String(payloadData.status || payloadData.Status || data.status || '').trim().toLowerCase();
+    // Hubtel returns responseCode "0000" even when status is "Unpaid"; strictly require Paid/Success!
+    const isPaid = ['paid', 'success', 'successful', 'completed'].includes(statusStr);
+    const ok = Boolean(res.ok && isPaid);
+    logApiActivity(
+      'payment',
+      'hubtel',
+      '/transactions/status',
+      res.status,
+      ok,
+      sanitizeLogText(`Status=${statusStr || 'unknown'} (${data.message || 'Checked'})`, [cfg.clientId, cfg.clientSecret])
+    );
     if (!ok) {
-      throw new Error(data.message || 'Payment not verified on Hubtel');
+      const apiMsg = data.message && !/^success$/i.test(String(data.message).trim()) ? data.message : '';
+      throw new Error(apiMsg || `Payment not verified on Hubtel (status: ${statusStr || `HTTP ${res.status}`})`);
     }
     return {
       verified: true,
-      amount: Number(data.data?.amount || 0),
+      amount: Number(payloadData.amount ?? payloadData.Amount ?? 0),
       reference,
-      channel: 'hubtel_momo',
+      status: statusStr,
+      channel: payloadData.paymentMethod || payloadData.PaymentMethod || 'hubtel_momo',
     };
   }
 
