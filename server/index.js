@@ -9,6 +9,7 @@ import { hashPassword, verifyPassword, signToken, verifyToken, generateCode } fr
 import {
   getGateway,
   getPaystackCredentials,
+  getHubtelCredentials,
   getEnabledGatewaysPublic,
   initializePayment,
   verifyExternalPayment,
@@ -44,7 +45,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 initDatabase();
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT || 5000);
+
+function getPublicOrigin(req) {
+  const host = req.get('x-forwarded-host') || req.get('host') || `localhost:${PORT}`;
+  const protoHeader = String(req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+  const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
+  const proto = isLocal ? (protoHeader || 'http') : 'https';
+  return `${proto}://${host}`;
+}
 
 app.use(cors());
 
@@ -596,6 +606,7 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
     const isDirectMomo = paymentMethod === 'paystack' ? directMomo !== false && Boolean(cleanMomoPhone) : false;
     const metadata = {
       buyerEmail: req.user.email,
+      payeeName: `${req.user.first_name || ''} ${req.user.last_name || ''}`.trim() || req.user.username,
       directMomo: isDirectMomo,
       momoPhone: cleanMomoPhone,
       momoNetwork: effectiveMomoNetwork,
@@ -612,13 +623,14 @@ app.post('/api/orders/purchase', requireAuth, async (req, res) => {
       'INSERT INTO payment_intents (reference, purpose, user_id, provider, amount, metadata_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
     ).run(reference, 'bundle_checkout', req.user.id, paymentMethod, totalCost, JSON.stringify(metadata), 'pending', new Date().toISOString());
 
+    const origin = getPublicOrigin(req);
     const init = await initializePayment({
       provider: paymentMethod,
       email: req.user.email,
       amount: totalCost,
       reference,
-      callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/?payment_ref=${reference}`,
-      webhookUrl: `${req.protocol}://${req.get('host')}/api/payments/${paymentMethod}/webhook`,
+      callbackUrl: callbackUrl || `${origin}/?payment_ref=${reference}`,
+      webhookUrl: `${origin}/api/payments/${paymentMethod}/webhook`,
       metadata,
     });
 
@@ -936,10 +948,12 @@ app.post('/api/afa-orders', requireAuth, async (req, res) => {
     const cleanMomo = String(momoPhone || phone).replace(/\D/g, '');
     const metadata = {
       fullName,
+      payeeName: fullName,
       phone,
       idNumber,
       dob,
       location,
+      description: `MTN AFA Registration (${fullName})`,
       directMomo: paymentMethod === 'paystack' && Boolean(cleanMomo),
       momoPhone: cleanMomo,
       momoNetwork,
@@ -948,12 +962,14 @@ app.post('/api/afa-orders', requireAuth, async (req, res) => {
       'INSERT INTO payment_intents (reference, purpose, user_id, provider, amount, metadata_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
     ).run(reference, 'afa_order', req.user.id, paymentMethod, fee, JSON.stringify(metadata), 'pending', new Date().toISOString());
 
+    const origin = getPublicOrigin(req);
     const init = await initializePayment({
       provider: paymentMethod,
       email: req.user.email,
       amount: fee,
       reference,
-      callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/?payment_ref=${reference}`,
+      callbackUrl: callbackUrl || `${origin}/?payment_ref=${reference}`,
+      webhookUrl: `${origin}/api/payments/${paymentMethod}/webhook`,
       metadata,
     });
 
@@ -1020,14 +1036,21 @@ app.post('/api/wallet/topup/init', requireAuth, async (req, res) => {
       'INSERT INTO payment_intents (reference, purpose, user_id, provider, amount, metadata_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
     ).run(reference, 'wallet_topup', req.user.id, provider, numAmount, JSON.stringify({ email: req.user.email }), 'pending', new Date().toISOString());
 
+    const origin = getPublicOrigin(req);
     const init = await initializePayment({
       provider,
       email: req.user.email,
       amount: numAmount,
       reference,
-      callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/?payment_ref=${reference}`,
-      webhookUrl: `${req.protocol}://${req.get('host')}/api/payments/${provider}/webhook`,
-      metadata: { purpose: 'wallet_topup', userId: req.user.id },
+      callbackUrl: callbackUrl || `${origin}/?payment_ref=${reference}`,
+      webhookUrl: `${origin}/api/payments/${provider}/webhook`,
+      metadata: {
+        purpose: 'wallet_topup',
+        userId: req.user.id,
+        payeeName: `${req.user.first_name || ''} ${req.user.last_name || ''}`.trim() || req.user.username,
+        phone: req.user.phone || '',
+        description: `BOSS_BUNDLE Wallet Top-up (${reference})`,
+      },
     });
 
     res.json({ amount: numAmount, ...init });
@@ -1117,7 +1140,18 @@ app.post('/api/payments/verify', async (req, res) => {
       return res.status(400).json({ error: 'Verified payment amount is less than order total.' });
     }
 
-    const settled = await settlePaymentIntent(reference, intent.provider.toUpperCase(), { fromVerifiedWebhook: false, serverVerified: true });
+    db.prepare(
+      `UPDATE payment_intents
+       SET server_verified = 1, verified_amount = COALESCE(NULLIF(?, 0), amount),
+           paystack_status = COALESCE(?, paystack_status), verified_at = ?
+       WHERE id = ?`
+    ).run(Number(verification.amount || intent.amount), verification.status || 'paid', new Date().toISOString(), intent.id);
+
+    const settled = await settlePaymentIntent(reference, intent.provider.toUpperCase(), {
+      fromVerifiedWebhook: Boolean(intent.webhook_verified),
+      serverVerified: true,
+    });
+    res.json({ verified: true, webhookVerified: Boolean(intent.webhook_verified), ...settled });
     res.json({ verified: true, ...settled });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -1205,20 +1239,54 @@ app.post('/api/payments/hubtel/webhook', async (req, res) => {
 
     const body = req.body || {};
     const data = body.Data || body.data || body;
-    const ref = data.ClientReference || data.clientReference;
-    const statusStr = String(data.Status || body.Status || '').toLowerCase();
+    const ref = String(data.ClientReference || data.clientReference || '').trim();
+    const statusStr = String(data.Status || data.status || body.Status || '').trim().toLowerCase();
     const responseCode = String(body.ResponseCode || body.responseCode || data.ResponseCode || '');
 
-    if (ref && (statusStr === 'success' || statusStr === 'paid' || responseCode === '0000')) {
-      const intent = db.prepare('SELECT * FROM payment_intents WHERE reference = ?').get(ref);
-      if (!intent) {
-        return res.status(404).json({ error: 'Payment reference not found' });
-      }
+    if (!ref) {
+      return res.json({ received: true });
+    }
+
+    const intent = db.prepare('SELECT * FROM payment_intents WHERE reference = ?').get(ref);
+    if (!intent) {
+      return res.status(404).json({ error: 'Payment reference not found' });
+    }
+
+    if (['failed', 'cancelled', 'canceled', 'declined', 'expired'].includes(statusStr)) {
+      db.prepare("UPDATE payment_intents SET status = 'failed', paystack_status = ?, failure_reason = ? WHERE id = ? AND status = 'pending'").run(
+        statusStr,
+        data.Description || body.Message || `Hubtel payment ${statusStr}`,
+        intent.id
+      );
+      logApiActivity('payment', 'hubtel', '/webhook', 200, false, `Hubtel webhook reported ${statusStr} for ${ref}`);
+      return res.json({ received: true, failed: true });
+    }
+
+    if (['success', 'paid', 'successful', 'completed'].includes(statusStr) || (responseCode === '0000' && statusStr !== 'unpaid')) {
       const paidAmount = Number(data.Amount ?? data.amount ?? intent.amount);
       if (paidAmount + 0.01 < Number(intent.amount)) {
         return res.status(400).json({ error: 'Payment amount mismatch' });
       }
-      const settled = await settlePaymentIntent(ref, 'HUBTEL', { fromVerifiedWebhook: true });
+
+      let serverVerified = true;
+      if (gw?.config?.clientId && gw?.config?.clientSecret && gw?.config?.merchantAccountNumber) {
+        const serverCheck = await verifyExternalPayment('hubtel', ref).catch((e) => {
+          logApiActivity('payment', 'hubtel', '/webhook/verify', 400, false, e.message);
+          return null;
+        });
+        if (!serverCheck?.verified) {
+          return res.status(400).json({ error: 'Hubtel server-side verification failed' });
+        }
+        serverVerified = true;
+      }
+
+      db.prepare(
+        `UPDATE payment_intents
+         SET webhook_verified = 1, server_verified = ?, verified_amount = ?, paystack_status = ?, verified_at = ?
+         WHERE id = ?`
+      ).run(serverVerified ? 1 : 0, paidAmount, statusStr || 'success', new Date().toISOString(), intent.id);
+
+      const settled = await settlePaymentIntent(ref, 'HUBTEL', { fromVerifiedWebhook: true, serverVerified });
       logApiActivity('payment', 'hubtel', '/webhook', 200, true, `Verified Hubtel webhook settled ${ref} & auto-dispatched to active supplier`);
       return res.json({ received: true, settled });
     }
@@ -1988,13 +2056,14 @@ app.post('/api/public/store/:identifier/checkout', async (req, res) => {
       'INSERT INTO payment_intents (reference, purpose, user_id, provider, amount, metadata_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
     ).run(reference, 'bundle_checkout', authUser?.id || null, paymentMethod, salePrice, JSON.stringify(metadata), 'pending', new Date().toISOString());
 
+    const origin = getPublicOrigin(req);
     const init = await initializePayment({
       provider: paymentMethod,
       email,
       amount: salePrice,
       reference,
-      callbackUrl: callbackUrl || `${req.protocol}://${req.get('host')}/store/${store.slug}?payment_ref=${reference}`,
-      webhookUrl: `${req.protocol}://${req.get('host')}/api/payments/${paymentMethod}/webhook`,
+      callbackUrl: callbackUrl || `${origin}/store/${store.slug}?payment_ref=${reference}`,
+      webhookUrl: `${origin}/api/payments/${paymentMethod}/webhook`,
       metadata,
     });
 
@@ -2562,6 +2631,22 @@ app.get('/api/admin/integrations', requireRole('super_admin'), (_req, res) => {
           },
         };
       }
+      if (g.provider === 'hubtel') {
+        const creds = getHubtelCredentials(cfg);
+        return {
+          ...g,
+          enabled: Boolean(g.enabled || creds.hasLiveCreds),
+          mode: creds.hasLiveCreds ? 'live' : g.mode,
+          envConfigured: creds.envConfigured,
+          config: {
+            ...cfg,
+            clientId: creds.clientId,
+            clientSecret: creds.envConfigured && creds.clientSecret ? `${creds.clientSecret.slice(0, 6)}••••••••` : creds.clientSecret,
+            merchantAccountNumber: creds.merchantAccountNumber,
+            webhookSecret: process.env.HUBTEL_WEBHOOK_SECRET ? '•••••••• (from Render env)' : creds.webhookSecret || '',
+          },
+        };
+      }
       return {
         ...g,
         enabled: Boolean(g.enabled),
@@ -2683,7 +2768,7 @@ app.put('/api/admin/integrations/gateway/:provider', requireRole('super_admin'),
   const existingCfg = JSON.parse(existing.config_json || '{}');
   const nextCfg = { ...(config || {}) };
   // Never overwrite real secret with masked env placeholder
-  for (const key of ['secretKey', 'webhookSecret']) {
+  for (const key of ['secretKey', 'webhookSecret', 'clientSecret']) {
     if (typeof nextCfg[key] === 'string' && nextCfg[key].includes('••••')) {
       nextCfg[key] = existingCfg[key] || '';
     }
@@ -2733,6 +2818,39 @@ app.post('/api/admin/integrations/gateway/:provider/test', requireRole('super_ad
       const data = await r.json();
       logApiActivity('payment', 'flutterwave', '/v3/banks/GH', r.status, data.status === 'success', data.message || 'Tested');
       return res.json({ ok: data.status === 'success', message: data.message || 'Flutterwave test completed' });
+    }
+
+    if (provider === 'hubtel') {
+      const { clientId, clientSecret, merchantAccountNumber } = gw.config || {};
+      if (!clientId && !clientSecret && !merchantAccountNumber) {
+        return res.json({
+          ok: true,
+          mode: 'sandbox',
+          message: 'No Hubtel credentials entered yet — enter Client ID, Client Secret & Merchant Account Number to test live https://payproxyapi.hubtel.com/items/initiate.',
+        });
+      }
+      if (!clientId || !clientSecret || !merchantAccountNumber) {
+        return res.status(400).json({
+          ok: false,
+          message: 'Hubtel requires Client ID, Client Secret, and Merchant Account Number.',
+        });
+      }
+      const auth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+      const statusUrl = `https://api-txnstatus.hubtel.com/transactions/${encodeURIComponent(merchantAccountNumber)}/status?clientReference=BB-PING-CHECK`;
+      const r = await fetchWithTimeout(statusUrl, { headers: { Authorization: `Basic ${auth}`, Accept: 'application/json' } }, 12000);
+      const text = await r.text();
+      let data = {};
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = {};
+      }
+      const authOk = r.status !== 401 && r.status !== 403 && r.status < 500;
+      const msg = authOk
+        ? `Hubtel Authenticated! Merchant ${merchantAccountNumber} reachable (HTTP ${r.status}). Checkout endpoint https://payproxyapi.hubtel.com/items/initiate is ready.`
+        : `Hubtel auth failed (HTTP ${r.status}): ${data?.message || 'Check your Client ID, Client Secret, and Merchant Account Number.'}`;
+      logApiActivity('payment', 'hubtel', '/transactions/status (test)', r.status, authOk, msg);
+      return res.status(authOk ? 200 : 400).json({ ok: authOk, status: r.status, message: msg });
     }
 
     res.json({ ok: true, message: `${gw.display_name} configuration saved and active.` });
