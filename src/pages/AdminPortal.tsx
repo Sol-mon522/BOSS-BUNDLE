@@ -78,6 +78,7 @@ export const AdminPortal: React.FC<{
   const [orderTestNetwork, setOrderTestNetwork] = useState('MTN');
   const [orderTestVolume, setOrderTestVolume] = useState('1');
   const [orderTestPhone, setOrderTestPhone] = useState('0590000000');
+  const [orderTestDryRun, setOrderTestDryRun] = useState(true);
   const [orderTestLoading, setOrderTestLoading] = useState(false);
   const [orderTestResult, setOrderTestResult] = useState<any>(null);
 
@@ -405,6 +406,7 @@ export const AdminPortal: React.FC<{
           network: orderTestNetwork,
           volumeGb: Number(orderTestVolume),
           beneficiaryPhone: orderTestPhone,
+          dryRun: orderTestDryRun,
         }),
       });
       setOrderTestResult(res);
@@ -1776,7 +1778,7 @@ export const AdminPortal: React.FC<{
 
                   <div>
                     <label className="block font-semibold text-slate-500 mb-1">
-                      JSON Payload Template (Placeholders: {'{{network_code}}'}, {'{{volume_gb}}'}, {'{{volume_mb}}'}, {'{{package_label}}'}, {'{{phone}}'}, {'{{reference}}'})
+                      JSON Payload Template (Placeholders: {'{{bundle_code}}'}, {'{{network_code}}'}, {'{{volume_gb}}'}, {'{{volume_mb}}'}, {'{{package_label}}'}, {'{{phone}}'}, {'{{reference}}'})
                     </label>
                     <textarea
                       rows={2}
@@ -1800,6 +1802,7 @@ export const AdminPortal: React.FC<{
                     <button
                       onClick={() => {
                         setOrderTestTarget(sup);
+                        setOrderTestDryRun(String(sup.base_url || '').toLowerCase().includes('ordermartgh.com'));
                         setOrderTestResult(null);
                       }}
                       className="px-4 py-2 rounded-xl bg-purple-600 text-white font-bold flex items-center gap-1 cursor-pointer"
@@ -2178,11 +2181,27 @@ export const AdminPortal: React.FC<{
               </button>
             </div>
 
-            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
-              This sends a real <b>{orderTestTarget.http_method || 'POST'}</b> request to{' '}
-              <code className="font-mono font-bold">{orderTestTarget.base_url}</code> +{' '}
-              <code className="font-mono font-bold">{orderTestTarget.endpoint_path}</code> (duplicate prefixes stripped automatically).
-              Use your vendor's sandbox/test API key if you do not want to place a live order.
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 space-y-2">
+              <div>
+                Live orders send <b>{orderTestTarget.http_method || 'POST'}</b> to{' '}
+                <code className="font-mono font-bold">{orderTestTarget.base_url}</code> +{' '}
+                <code className="font-mono font-bold">
+                  {String(orderTestTarget.base_url || '').toLowerCase().includes('ordermartgh.com') && orderTestDryRun
+                    ? '/orders/precheck'
+                    : orderTestTarget.endpoint_path}
+                </code>{' '}
+                (duplicate prefixes stripped automatically).
+              </div>
+              {String(orderTestTarget.base_url || '').toLowerCase().includes('ordermartgh.com') && (
+                <label className="flex items-center gap-2 font-bold text-[11px] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={orderTestDryRun}
+                    onChange={(e) => setOrderTestDryRun(e.target.checked)}
+                  />
+                  Use Safe Precheck (/orders/precheck — validates route, key &amp; bundle with GHS 0.00 charged)
+                </label>
+              )}
             </div>
 
             <div className="grid grid-cols-3 gap-2.5">
