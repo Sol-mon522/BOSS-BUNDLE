@@ -191,18 +191,28 @@ export function App() {
     const onPop = () => setRoutePath(window.location.pathname);
     window.addEventListener('popstate', onPop);
 
-    // Handle Paystack/Flutterwave redirect callback ?payment_ref=...
+    // Handle Paystack/Hubtel/Flutterwave redirect callback ?payment_ref=...
     const params = new URLSearchParams(window.location.search);
-    const paymentRef = params.get('payment_ref') || params.get('reference') || params.get('trxref');
+    const paymentRef = params.get('payment_ref') || params.get('reference') || params.get('trxref') || params.get('clientReference');
     if (paymentRef) {
       api<any>(`/api/payments/status/${encodeURIComponent(paymentRef)}`)
-        .then((st) => {
-          if (st.status === 'completed' && st.webhookVerified) {
-            notify('Payment confirmed via Paystack and order processed!');
+        .then(async (st) => {
+          if (st.status === 'completed' && (st.webhookVerified || st.serverVerified)) {
+            notify(`Payment confirmed via ${String(st.provider || 'gateway').toUpperCase()} and order processed!`);
           } else if (st.status === 'failed') {
             notify(st.failureReason || 'Payment failed or was declined.', true);
+          } else if (st.provider === 'hubtel' || st.provider === 'flutterwave') {
+            const vr = await api<any>('/api/payments/verify', {
+              method: 'POST',
+              body: JSON.stringify({ reference: paymentRef }),
+            }).catch((e) => ({ error: e.message }));
+            if (vr?.verified) {
+              notify(`Payment verified via ${String(st.provider).toUpperCase()} and order processed!`);
+            } else {
+              notify(vr?.error || `Payment ${paymentRef} is still awaiting confirmation...`);
+            }
           } else {
-            notify(`Payment ${paymentRef} is awaiting Paystack webhook confirmation...`);
+            notify(`Payment ${paymentRef} is awaiting webhook confirmation...`);
           }
           window.history.replaceState({}, '', window.location.pathname);
           refreshUserAndData();
